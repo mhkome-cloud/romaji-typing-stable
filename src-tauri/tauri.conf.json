@@ -1,0 +1,64 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "日本語入力マスター",
+  "version": "0.6.0",
+  "identifier": "com.local.romaji-typing",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "日本語入力マスター",
+        "width": 960,
+        "height": 640,
+        "minWidth": 960,
+        "minHeight": 640,
+        "resizable": true,
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "createUpdaterArtifacts": true,
+    "resources": {
+      "resources/word-editor.bat": "word-editor.bat",
+      "resources/wordsets/README.txt": "wordsets/README.txt"
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "wix": {
+        "language": "ja-JP"
+      },
+      "nsis": {
+        "languages": ["Japanese"],
+        "displayLanguageSelector": false
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "windows": {
+        "installMode": "quiet"
+      },
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE5MUYwM0FGNDQwMDE1NTYKUldSV0ZRQkVyd01mR1F6V3l6U3VSeDFZMm55Z3VwYlhYNjUzOEpGWkNzM3ZKWFR2VFBiNEM0NmQK",
+      "endpoints": [
+        "https://github.com/mhkome-cloud/romaji-typing-stable/releases/latest/download/latest.json"
+      ]
+    }
+  }
+}

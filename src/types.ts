@@ -1,0 +1,152 @@
+export type Difficulty =
+  | "word"
+  | "sokuon"
+  | "katakana-choon"
+  | "easy"
+  | "normal"
+  | "hard"
+  | "aiueo"
+  | "home-mid"
+  | "home-upper"
+  | "home-lower"
+  | "home-all";
+
+export type WordSet =
+  | "aiueo"
+  | "dakuon"
+  | "youon"
+  | "sokuon"
+  | "katakana-choon"
+  | "basic"
+  | "joyo"
+  | "nandoku"
+  | `ext:${string}`;
+
+/**
+ * 変換モード
+ * - "none": 通常タイピング（スペース変換なし）
+ * - "space": Space キーで変換して次の文節へ進む
+ * - "space-enter": Space キーで変換 → Enter キーで確定して次へ進む
+ */
+export type ConvertMode = "none" | "space" | "space-enter";
+
+export interface PhraseChunk {
+  /** ひらがな読み（例: "きょうは"） */
+  kana: string;
+  /** 変換後の表記（例: "今日は"） */
+  display: string;
+  /** 変換が必要かどうか（kana と display が異なる場合 true。未指定なら自動判定） */
+  convert?: boolean;
+}
+
+export interface Phrase {
+  id: string;
+  difficulty: Difficulty;
+  category: string;
+  chunks: PhraseChunk[];
+}
+
+/**
+ * 文章入力ミス時の Backspace 要件
+ * - "none": Backspace 不要（そのまま打ち直しOK）
+ * - "once": Backspace を1回押せば誤入力をまとめて消去
+ * - "all": 誤入力した回数だけ Backspace を押して1文字ずつ消去
+ */
+export type BackspaceMode = "none" | "once" | "all";
+
+export type ThemeId =
+  | "natural"
+  | "dark"
+  | "pastel"
+  | "sakura"
+  | "summer"
+  | "autumn"
+  | "snow";
+
+export type AvatarDisplayMode = "both" | "no-title" | "no-play" | "off";
+
+export type DemoSpeed = 1 | 2 | 3 | 4 | 5 | "trainer";
+
+export interface GameSettings {
+  difficulty: Difficulty;
+  convertMode: ConvertMode;
+  /** 変換せずに飛ばせる最大文節数（0 = 毎回変換、1〜3 = その文節数まで飛ばせる、99 = 無制限） */
+  maxConvertSkip: 0 | 1 | 2 | 3 | 99;
+  backspaceMode: BackspaceMode;
+  /** 単語モードの出題セット（基本 / 常用漢字 / 難読各種） */
+  wordSet: WordSet;
+  questionCount: number;
+  /** 時間制限モード（0 = 問題数指定、0.5 = 30秒[開発版のみ]、5 / 8 / 10 = 分） */
+  timeLimitMinutes: 0 | 0.5 | 5 | 8 | 10;
+  soundEnabled: boolean;
+  /** タイトル画面に第01講〜第08講を表示するか */
+  showCourseMenu: boolean;
+  /** 練習量オプションにエンドレスを表示するか */
+  endlessOptionEnabled: boolean;
+  /** 起動時にアップデートを自動確認するか */
+  autoCheckUpdate: boolean;
+  /** タイトル画面放置時にデモを自動再生するか */
+  demoEnabled: boolean;
+  /** タイトル画面で何分放置後にデモを開始するか */
+  demoIdleMinutes: 1 | 2 | 3 | 5 | 10;
+  /** デモ入力速度（1〜5=各レベルのクリア基準KPM / "trainer"=自分の記録） */
+  demoSpeed: DemoSpeed;
+  /** デモのタイポ発生率（0 / 1 / 10 %） */
+  demoTypoRate: 0 | 1 | 10;
+  /** カラーテーマ（アプリ再起動後に反映） */
+  theme: ThemeId;
+  /** パーソナルトレーナーモード（初期OFF） */
+  personalTrainerEnabled: boolean;
+  /** キャラクター（Live2D風アバター）表示設定 */
+  avatarMode: AvatarDisplayMode;
+}
+
+export interface GameStats {
+  totalKeys: number;
+  correctKeys: number;
+  missKeys: number;
+  convertMisses: number;
+  enterMisses: number;
+  convertCount: number;
+  phrasesCompleted: number;
+  elapsedMs: number;
+  missedCharCounts: Record<string, number>;
+}
+
+export interface RabLesson {
+  number: number;
+  id: string;
+  title: string;
+  description: string;
+  tip: string;
+  phrases: Phrase[];
+}
+
+export interface HighScoreEntry {
+  score: number;
+  kpm: number;
+  accuracy: number;
+  difficulty: Difficulty;
+  convertMode: ConvertMode;
+  questionCount: number;
+  date: string;
+}
+
+export interface TrainerSessionRecord {
+  id: string;
+  timestamp: number;
+  dateLabel: string;
+  modeLabel: string;
+  difficulty: Difficulty;
+  convertMode: ConvertMode;
+  score: number;
+  kpm: number;
+  accuracy: number;
+  totalKeys: number;
+  missKeys: number;
+  convertMisses: number;
+  enterMisses: number;
+  phrasesCompleted: number;
+  elapsedMs: number;
+  missedCharCounts: Record<string, number>;
+}

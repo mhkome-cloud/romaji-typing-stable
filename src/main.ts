@@ -1,0 +1,4484 @@
+import "./styles.css";
+import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { check } from "@tauri-apps/plugin-updater";
+import { exit, relaunch } from "@tauri-apps/plugin-process";
+import pkg from "../package.json";
+import rawPhrases from "./data/phrases.json";
+import rawRabCourse from "./data/rabCourse.json";
+import rawSokuonPhrases from "./data/sokuonPhrases.json";
+import rawKatakanaChoonPhrases from "./data/katakanaChoonPhrases.json";
+import rawJoyoWords from "./data/joyoWords.json";
+import rawNandokuWords from "./data/nandokuWords.json";
+import rawDakuonWords from "./data/dakuonWords.json";
+import rawYouonWords from "./data/youonWords.json";
+import { ImeSession } from "./engine/imeSession";
+import { sound } from "./engine/sound";
+import { Live2DAvatar as FemaleAvatar } from "./engine/live2dAvatar";
+import { Live2DAvatar as MaleAvatar } from "./engine/live2dAvatar2";
+import {
+  analyzeTrainerHistory,
+  buildAiTrainingPrompt,
+  promptTopicLabel,
+  type PromptTopic,
+} from "./engine/trainer";
+import type {
+  AvatarDisplayMode,
+  BackspaceMode,
+  ConvertMode,
+  Difficulty,
+  GameSettings,
+  GameStats,
+  HighScoreEntry,
+  Phrase,
+  RabLesson,
+  ThemeId,
+  TrainerSessionRecord,
+  WordSet,
+} from "./types";
+
+let phrases: Phrase[] = rawPhrases as Phrase[];
+const rabLessons: RabLesson[] = rawRabCourse as RabLesson[];
+const sokuonPhrases: Phrase[] = rawSokuonPhrases as Phrase[];
+const katakanaChoonPhrases: Phrase[] = rawKatakanaChoonPhrases as Phrase[];
+const joyoWords: Phrase[] = rawJoyoWords as Phrase[];
+const nandokuWords: Phrase[] = rawNandokuWords as Phrase[];
+const dakuonWords: Phrase[] = rawDakuonWords as Phrase[];
+const youonWords: Phrase[] = rawYouonWords as Phrase[];
+
+interface ExternalWordSetFile {
+  name: string;
+  ext: string;
+  content: string;
+}
+
+interface ExternalWordSet {
+  name: string;
+  phrases: Phrase[];
+}
+
+let externalWordSets: ExternalWordSet[] = [];
+let wordsetsDirPath = "";
+let launchedAsEditor = false;
+let editorSelectedName = "";
+let editorSetName = "";
+let editorEntries: { kana: string; display: string }[] = [];
+let editorStatus = "";
+const RAB_PROGRESS_KEY = "romaji_typing_rab_cleared_v1";
+// GitHub Actions の正式リリースビルド時のみ VITE_RELEASE_BUILD="true" になり開発用プリセットを除外する
+const IS_DEV_BUILD = import.meta.env.VITE_RELEASE_BUILD !== "true";
+
+const HOME_KEY_SETS: Record<string, string> = {
+  "home-mid": "asdfghjkl",
+  "home-upper": "asdfghjklqwertyuiop",
+  "home-lower": "asdfghjklzxcvbnm",
+  "home-all": "abcdefghijklmnopqrstuvwxyz",
+};
+
+function isHomeMode(diff: Difficulty): boolean {
+  return diff in HOME_KEY_SETS;
+}
+
+const AIUEO_ROWS: { label: string; kana: string }[] = [
+  { label: "あ行", kana: "あいうえお" },
+  { label: "か行", kana: "かきくけこ" },
+  { label: "さ行", kana: "さしすせそ" },
+  { label: "た行", kana: "たちつてと" },
+  { label: "な行", kana: "なにぬねの" },
+  { label: "は行", kana: "はひふへほ" },
+  { label: "ま行", kana: "まみむめも" },
+  { label: "や行", kana: "やゆよ" },
+  { label: "ら行", kana: "らりるれろ" },
+  { label: "わ行", kana: "わをん" },
+];
+
+const AIUEO_PHRASES: Phrase[] = AIUEO_ROWS.map((row, idx) => ({
+  id: `aiueo-${idx + 1}`,
+  difficulty: "aiueo",
+  category: `五十音（${row.label}）`,
+  chunks: [{ kana: row.kana, display: row.kana, convert: false }],
+}));
+
+function isAiueoMode(diff: Difficulty): boolean {
+  return diff === "aiueo" || (diff === "word" && settings.wordSet === "aiueo");
+}
+const HIGHSCORE_KEY = "romaji_typing_highscores_v1";
+const SETTINGS_KEY = "romaji_typing_settings_v1";
+const TRAINER_HISTORY_KEY = "romaji_typing_trainer_history_v1";
+
+type Screen = "title" | "course" | "settings" | "editor" | "trainer" | "play" | "result";
+
+const DEFAULT_SETTINGS: GameSettings = {
+  difficulty: "easy",
+  convertMode: "space",
+  maxConvertSkip: 99,
+  backspaceMode: "once",
+  wordSet: "basic",
+  questionCount: 10,
+  timeLimitMinutes: 0,
+  soundEnabled: true,
+  showCourseMenu: true,
+  endlessOptionEnabled: false,
+  autoCheckUpdate: false,
+  demoEnabled: false,
+  demoIdleMinutes: 2,
+  demoSpeed: 3,
+  demoTypoRate: 1,
+  theme: "natural",
+  personalTrainerEnabled: false,
+  avatarMode: "no-title",
+};
+
+let settings: GameSettings = loadSettings();
+// テーマは起動時に確定し、変更時はアプリ再起動後に反映する
+const ACTIVE_THEME: ThemeId = settings.theme;
+document.documentElement.dataset.theme = ACTIVE_THEME;
+let screen: Screen = "title";
+
+// ゲーム進行状態
+let queue: Phrase[] = [];
+let phraseIdx = 0;
+let session: ImeSession | null = null;
+// 文章入力中の誤入力バッファ（Backspace で消すまで次へ進めない）
+let wrongBuffer = "";
+// Backspace 不要モードで同一文字の連続ミスを1回だけ数えるフラグ
+let missCountedAtPos = false;
+// ホームポジション 1文字練習モード用
+let homeLetters: string[] = [];
+let homeIdx = 0;
+// RAB キーボード講座（第01〜08講）用
+let activeRabLesson: RabLesson | null = null;
+let startTime = 0;
+let timerId: number | null = null;
+let elapsedMs = 0;
+let feedbackMessage = "";
+let stageFlash: "" | "miss" | "convert" = "";
+let stageFlashTimer: number | null = null;
+let countdownStep: "3" | "2" | "1" | "スタート！" | null = null;
+let countdownTimer: number | null = null;
+let stats: GameStats = createEmptyStats();
+
+// デモ再生モード用
+let demoActive = false;
+let demoStartedAt = 0;
+let demoMouseGraceMs = 400;
+let demoStepTimer: number | null = null;
+let demoExtraMissRemaining = 0;
+let demoOverrunChars = "";
+let demoConsecutiveMissCount = 0;
+let demoPrevDifficulty: Difficulty = "easy";
+let demoLastMouseX: number | null = null;
+let demoLastMouseY: number | null = null;
+let idleTimer: number | null = null;
+
+// パーソナルトレーナー画面用
+let trainerPromptCount: 30 | 50 | 100 = 50;
+let trainerPromptTopic: PromptTopic = "daily";
+let trainerCopyFeedback = "";
+let trainerReturnScreen: "title" | "result" = "title";
+
+// Live2D風アバター（左：女性キャラ / 右：男性キャラ）
+let leftAvatar: FemaleAvatar | null = null;
+let rightAvatar: MaleAvatar | null = null;
+let trainerFemaleAvatar: FemaleAvatar | null = null;
+let trainerMaleAvatar: MaleAvatar | null = null;
+let trainerAvatarMotionTimer: number | null = null;
+let avatarCombo = 0;
+let avatarLightPassTimers: number[] = [];
+let avatarIdleMotionTimer: number | null = null;
+let avatarIdleSubTimer: number | null = null;
+let lastAvatarScreen: Screen | null = null;
+let avatarTransitionRaf1: number | null = null;
+let avatarTransitionRaf2: number | null = null;
+let halfwayTriggered = false;
+let exitingApp = false;
+
+// クリア基準 KPM に合わせた 5 段階のデモ速度
+const DEMO_SPEED_KPM: Record<1 | 2 | 3 | 4 | 5, number> = {
+  1: 60,  // 基礎練習基準
+  2: 80,  // 単語・初級基準
+  3: 220, // 中級基準
+  4: 260, // 上級（問題数）基準
+  5: 300, // 上級（時間制限）基準
+};
+
+// 左右の隣キー（最優先）
+const QWERTY_SIDE_NEIGHBORS: Record<string, string> = {
+  q: "w", w: "qe", e: "wr", r: "et", t: "ry", y: "tu", u: "yi", i: "uo", o: "ip", p: "o-",
+  a: "s", s: "ad", d: "sf", f: "dg", g: "fh", h: "gj", j: "hk", k: "jl", l: "k",
+  z: "x", x: "zc", c: "xv", v: "cb", b: "vn", n: "bm", m: "n,",
+  ",": "m.", ".": ",/", "-": "0p",
+};
+
+// よく押し間違えやすい定番パターン（Z↔D、同指の上下、小指・薬指の迷いなど）
+const QWERTY_COMMON_SLIPS: Record<string, string> = {
+  z: "ds",
+  d: "ze",
+  a: "qz",
+  s: "wz",
+  e: "ds",
+  r: "ft",
+  t: "gf",
+  y: "hu",
+  u: "ji",
+  i: "ko",
+  o: "lp",
+  p: "l-",
+  f: "rv",
+  g: "tb",
+  h: "yn",
+  j: "um",
+  k: "i,",
+  l: "o.",
+  c: "df",
+  v: "fg",
+  b: "gh",
+  n: "hj",
+  m: "jk",
+  "-": "p0",
+};
+
+const app = document.querySelector<HTMLDivElement>("#app")!;
+
+function createEmptyStats(): GameStats {
+  return {
+    totalKeys: 0,
+    correctKeys: 0,
+    missKeys: 0,
+    convertMisses: 0,
+    enterMisses: 0,
+    convertCount: 0,
+    phrasesCompleted: 0,
+    elapsedMs: 0,
+    missedCharCounts: {},
+  };
+}
+
+function loadSettings(): GameSettings {
+  try {
+    const saved = localStorage.getItem(SETTINGS_KEY);
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      const endlessOptionEnabled =
+        parsed.endlessOptionEnabled ?? DEFAULT_SETTINGS.endlessOptionEnabled;
+      const rawCount = parsed.questionCount ?? DEFAULT_SETTINGS.questionCount;
+      const allowedCounts = IS_DEV_BUILD
+        ? endlessOptionEnabled
+          ? [0, 1, 10, 15, 20]
+          : [1, 10, 15, 20]
+        : endlessOptionEnabled
+          ? [0, 10, 15, 20]
+          : [10, 15, 20];
+      const validCount = allowedCounts.includes(rawCount) ? rawCount : DEFAULT_SETTINGS.questionCount;
+      const rawMinutes = parsed.timeLimitMinutes ?? DEFAULT_SETTINGS.timeLimitMinutes;
+      const allowedMinutes: GameSettings["timeLimitMinutes"][] = IS_DEV_BUILD
+        ? [0, 0.5, 5, 8, 10]
+        : [0, 5, 8, 10];
+      const validMinutes = allowedMinutes.includes(rawMinutes)
+        ? (rawMinutes as GameSettings["timeLimitMinutes"])
+        : DEFAULT_SETTINGS.timeLimitMinutes;
+      return {
+        difficulty: parsed.difficulty ?? DEFAULT_SETTINGS.difficulty,
+        convertMode: parsed.convertMode ?? DEFAULT_SETTINGS.convertMode,
+        maxConvertSkip: ([0, 1, 2, 3, 99] as const).includes(parsed.maxConvertSkip)
+          ? parsed.maxConvertSkip
+          : DEFAULT_SETTINGS.maxConvertSkip,
+        backspaceMode: parsed.backspaceMode ?? DEFAULT_SETTINGS.backspaceMode,
+        wordSet:
+          (["aiueo", "dakuon", "youon", "sokuon", "katakana-choon", "basic", "joyo", "nandoku"] as const).includes(
+            parsed.wordSet
+          ) ||
+          (typeof parsed.wordSet === "string" && parsed.wordSet.startsWith("ext:"))
+            ? parsed.wordSet
+            : typeof parsed.wordSet === "string" && parsed.wordSet.startsWith("nandoku")
+              ? "nandoku"
+              : parsed.joyoWordMode
+                ? "joyo"
+                : DEFAULT_SETTINGS.wordSet,
+        questionCount: validCount,
+        timeLimitMinutes: validMinutes,
+        soundEnabled: parsed.soundEnabled ?? DEFAULT_SETTINGS.soundEnabled,
+        showCourseMenu: parsed.showCourseMenu ?? DEFAULT_SETTINGS.showCourseMenu,
+        endlessOptionEnabled,
+        autoCheckUpdate: parsed.autoCheckUpdate ?? DEFAULT_SETTINGS.autoCheckUpdate,
+        demoEnabled: parsed.demoEnabled ?? DEFAULT_SETTINGS.demoEnabled,
+        demoIdleMinutes: [1, 2, 3, 5, 10].includes(parsed.demoIdleMinutes)
+          ? parsed.demoIdleMinutes
+          : DEFAULT_SETTINGS.demoIdleMinutes,
+        demoSpeed:
+          parsed.demoSpeed === "trainer" &&
+          (parsed.personalTrainerEnabled ?? DEFAULT_SETTINGS.personalTrainerEnabled)
+            ? "trainer"
+            : [1, 2, 3, 4, 5].includes(parsed.demoSpeed)
+              ? parsed.demoSpeed
+              : DEFAULT_SETTINGS.demoSpeed,
+        demoTypoRate: [0, 1, 10].includes(parsed.demoTypoRate)
+          ? parsed.demoTypoRate
+          : DEFAULT_SETTINGS.demoTypoRate,
+        theme:
+          parsed.theme === "monotone"
+            ? "snow"
+            : (["natural", "dark", "pastel", "sakura", "summer", "autumn", "snow"] as const).includes(
+                  parsed.theme
+                )
+              ? parsed.theme
+              : DEFAULT_SETTINGS.theme,
+        personalTrainerEnabled:
+          parsed.personalTrainerEnabled ?? DEFAULT_SETTINGS.personalTrainerEnabled,
+        avatarMode: (["both", "no-title", "no-play", "off"] as const).includes(parsed.avatarMode)
+          ? parsed.avatarMode
+          : DEFAULT_SETTINGS.avatarMode,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { ...DEFAULT_SETTINGS };
+}
+
+function saveSettings() {
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // ignore
+  }
+}
+
+function loadHighScores(): HighScoreEntry[] {
+  try {
+    const saved = localStorage.getItem(HIGHSCORE_KEY);
+    if (saved) return JSON.parse(saved);
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function saveHighScore(entry: HighScoreEntry) {
+  const list = [entry, ...loadHighScores()]
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5);
+  try {
+    localStorage.setItem(HIGHSCORE_KEY, JSON.stringify(list));
+  } catch {
+    // ignore
+  }
+}
+
+function loadTrainerHistory(): TrainerSessionRecord[] {
+  try {
+    const saved = localStorage.getItem(TRAINER_HISTORY_KEY);
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function appendTrainerRecord(record: TrainerSessionRecord) {
+  const list = [...loadTrainerHistory(), record].slice(-100);
+  try {
+    localStorage.setItem(TRAINER_HISTORY_KEY, JSON.stringify(list));
+  } catch {
+    // ignore
+  }
+}
+
+function clearTrainerHistory() {
+  try {
+    localStorage.removeItem(TRAINER_HISTORY_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function shuffle<T>(arr: T[]): T[] {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+function modeLabel(mode: ConvertMode): string {
+  switch (mode) {
+    case "none":
+      return "通常モード";
+    case "space":
+      return "Space 変換";
+    case "space-enter":
+      return "Space + Enter";
+  }
+}
+
+function getAvailableWordSets(): WordSet[] {
+  return [
+    "basic",
+    "aiueo",
+    "dakuon",
+    "youon",
+    "sokuon",
+    "katakana-choon",
+    "joyo",
+    "nandoku",
+    ...externalWordSets.map((s) => `ext:${s.name}` as WordSet),
+  ];
+}
+
+function wordSetLabel(set: WordSet): string {
+  switch (set) {
+    case "aiueo":
+      return "あいうえお";
+    case "dakuon":
+      return "濁音・半濁音";
+    case "youon":
+      return "拗音";
+    case "sokuon":
+      return "促音";
+    case "katakana-choon":
+      return "カタカナ長音";
+    case "basic":
+      return "基本";
+    case "joyo":
+      return "常用漢字";
+    case "nandoku":
+      return "難読漢字";
+    default:
+      return set.startsWith("ext:") ? set.slice(4) : set;
+  }
+}
+
+function difficultyLabel(diff: Difficulty): string {
+  switch (diff) {
+    case "word":
+      return settings.wordSet === "basic" ? "単語" : `単語・${wordSetLabel(settings.wordSet)}`;
+    case "sokuon":
+      return "促音";
+    case "katakana-choon":
+      return "カタカナ長音";
+    case "easy":
+      return "初級";
+    case "normal":
+      return "中級";
+    case "hard":
+      return "上級";
+    case "aiueo":
+      return "あいうえお";
+    case "home-mid":
+      return "ホームポジション練習・中段のみ";
+    case "home-upper":
+      return "ホームポジション練習・中段＋上段";
+    case "home-lower":
+      return "ホームポジション練習・中段＋下段";
+    case "home-all":
+      return "ホームポジション練習・全キー";
+  }
+}
+
+function getPoolForDifficulty(diff: Difficulty): Phrase[] {
+  if (diff === "aiueo") {
+    return AIUEO_PHRASES;
+  }
+  if (diff === "sokuon") {
+    return sokuonPhrases;
+  }
+  if (diff === "katakana-choon") {
+    return katakanaChoonPhrases;
+  }
+  if (diff === "word") {
+    if (settings.wordSet === "aiueo") {
+      return AIUEO_PHRASES;
+    }
+    if (settings.wordSet === "dakuon") {
+      return dakuonWords;
+    }
+    if (settings.wordSet === "youon") {
+      return youonWords;
+    }
+    if (settings.wordSet === "sokuon") {
+      return sokuonPhrases;
+    }
+    if (settings.wordSet === "katakana-choon") {
+      return katakanaChoonPhrases;
+    }
+    if (settings.wordSet === "joyo") {
+      return joyoWords;
+    }
+    if (settings.wordSet === "nandoku") {
+      return nandokuWords;
+    }
+    if (settings.wordSet.startsWith("ext:")) {
+      const targetName = settings.wordSet.slice(4);
+      const found = externalWordSets.find((s) => s.name === targetName);
+      if (found && found.phrases.length > 0) {
+        return found.phrases;
+      }
+    }
+  }
+  const list = phrases.filter((p) => p.difficulty === diff);
+  if (diff === "easy" || diff === "word") {
+    // 単語・初級は伸ばし棒（ー）やカタカナ表記を含まないお題のみに限定
+    const filtered = list.filter((p) =>
+      p.chunks.every((c) => !/[ーァ-ヴ]/.test(c.kana) && !/[ーァ-ヴ]/.test(c.display))
+    );
+    return filtered.length > 0 ? filtered : list;
+  }
+  return list;
+}
+
+function getHomeLetterCount(): number {
+  return 50;
+}
+
+function generateHomeLetters(diff: Difficulty, count: number): string[] {
+  const charset = HOME_KEY_SETS[diff] ?? HOME_KEY_SETS["home-all"];
+  const result: string[] = [];
+  for (let i = 0; i < count; i++) {
+    let ch = charset[Math.floor(Math.random() * charset.length)];
+    // 直前と同じ文字が連続しないようにする
+    if (charset.length > 1 && i > 0 && ch === result[i - 1]) {
+      const idx = charset.indexOf(ch);
+      ch = charset[(idx + 1 + Math.floor(Math.random() * (charset.length - 1))) % charset.length];
+    }
+    result.push(ch);
+  }
+  return result;
+}
+
+function loadRabCleared(): number[] {
+  try {
+    const saved = localStorage.getItem(RAB_PROGRESS_KEY);
+    if (saved) return JSON.parse(saved);
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function markRabCleared(lessonNumber: number) {
+  const set = new Set(loadRabCleared());
+  set.add(lessonNumber);
+  try {
+    localStorage.setItem(RAB_PROGRESS_KEY, JSON.stringify(Array.from(set).sort((a, b) => a - b)));
+  } catch {
+    // ignore
+  }
+}
+
+function stopCountdown() {
+  if (countdownTimer !== null) {
+    window.clearTimeout(countdownTimer);
+    countdownTimer = null;
+  }
+  countdownStep = null;
+}
+
+function startCountdown() {
+  stopCountdown();
+  const steps: { label: "3" | "2" | "1" | "スタート！"; duration: number; isStart: boolean }[] = [
+    { label: "3", duration: 1000, isStart: false },
+    { label: "2", duration: 1000, isStart: false },
+    { label: "1", duration: 1000, isStart: false },
+    { label: "スタート！", duration: 650, isStart: true },
+  ];
+
+  const runStep = (idx: number) => {
+    if (screen !== "play" || demoActive) {
+      stopCountdown();
+      return;
+    }
+    if (idx >= steps.length) {
+      stopCountdown();
+      render();
+      return;
+    }
+    const step = steps[idx];
+    countdownStep = step.label;
+    if (step.isStart) {
+      sound.countdownStart();
+      avatarOnCountdownStart();
+    } else {
+      sound.countdownTick();
+    }
+    render();
+    countdownTimer = window.setTimeout(() => {
+      runStep(idx + 1);
+    }, step.duration);
+  };
+
+  runStep(0);
+}
+
+function buildCountdownOverlayHtml(): string {
+  if (!countdownStep) return "";
+  const isStart = countdownStep === "スタート！";
+  return `
+    <div class="countdown-overlay" aria-live="polite">
+      <div class="countdown-box ${isStart ? "countdown-start" : ""}">
+        <div class="countdown-text">${escapeHtml(countdownStep)}</div>
+        ${isStart ? "" : `<div class="countdown-sub">ホームポジションに指を置いて準備しましょう</div>`}
+      </div>
+    </div>
+  `;
+}
+
+function startRabLesson(lessonNumber: number) {
+  const lesson = rabLessons.find((l) => l.number === lessonNumber);
+  if (!lesson) return;
+
+  stopDemoTimers();
+  stopCountdown();
+  demoActive = false;
+  halfwayTriggered = false;
+  activeRabLesson = lesson;
+  stats = createEmptyStats();
+  feedbackMessage = "";
+  stageFlash = "";
+  sound.enabled = settings.soundEnabled;
+  sound.preload();
+
+  queue = [...lesson.phrases];
+  phraseIdx = 0;
+  homeLetters = [];
+  homeIdx = 0;
+  setupCurrentPhrase();
+
+  screen = "play";
+  startTime = 0;
+  elapsedMs = 0;
+  if (timerId !== null) window.clearInterval(timerId);
+  timerId = window.setInterval(() => {
+    if (screen === "play" && startTime > 0) {
+      elapsedMs = performance.now() - startTime;
+      const timerEl = document.querySelector("#live-timer");
+      if (timerEl) timerEl.textContent = formatTime(elapsedMs);
+    }
+  }, 200);
+
+  startCountdown();
+}
+
+function isTimedMode(): boolean {
+  return (
+    !activeRabLesson &&
+    !demoActive &&
+    !isHomeMode(settings.difficulty) &&
+    settings.timeLimitMinutes > 0
+  );
+}
+
+function isEndlessMode(): boolean {
+  return (
+    !activeRabLesson &&
+    !demoActive &&
+    !isHomeMode(settings.difficulty) &&
+    settings.timeLimitMinutes === 0 &&
+    settings.questionCount === 0
+  );
+}
+
+function getDisplayTimerText(): string {
+  if (isTimedMode()) {
+    const limitMs = settings.timeLimitMinutes * 60 * 1000;
+    return formatTime(Math.max(0, limitMs - elapsedMs));
+  }
+  return formatTime(elapsedMs);
+}
+
+function appendMorePhrasesIfNeeded() {
+  if (!isTimedMode() && !isEndlessMode()) return;
+  const pool = getPoolForDifficulty(settings.difficulty);
+  if (pool.length === 0) return;
+  if (phraseIdx >= queue.length - 1) {
+    queue.push(...(isAiueoMode(settings.difficulty) ? pool : shuffle(pool)));
+  }
+}
+
+function appendMoreHomeLettersIfNeeded() {
+  if (!isTimedMode()) return;
+  if (homeIdx >= homeLetters.length - 5) {
+    homeLetters.push(...generateHomeLetters(settings.difficulty, 30));
+  }
+}
+
+function startGame(overrideDiff?: Difficulty) {
+  stopDemoTimers();
+  stopCountdown();
+  demoActive = false;
+  halfwayTriggered = false;
+  activeRabLesson = null;
+  if (overrideDiff) {
+    settings.difficulty = overrideDiff;
+    saveSettings();
+  }
+  stats = createEmptyStats();
+  feedbackMessage = "";
+  stageFlash = "";
+  sound.enabled = settings.soundEnabled;
+  sound.preload();
+
+  if (isHomeMode(settings.difficulty)) {
+    queue = [];
+    session = null;
+    homeLetters = generateHomeLetters(settings.difficulty, getHomeLetterCount());
+    homeIdx = 0;
+  } else {
+    const pool = getPoolForDifficulty(settings.difficulty);
+    const picked: Phrase[] = [];
+    const targetCount =
+      settings.timeLimitMinutes > 0 || settings.questionCount === 0
+        ? Math.max(pool.length, 6)
+        : settings.questionCount;
+    const ordered = isAiueoMode(settings.difficulty);
+    while (picked.length < targetCount && pool.length > 0) {
+      picked.push(...(ordered ? pool : shuffle(pool)));
+    }
+    queue = picked.slice(0, targetCount);
+    phraseIdx = 0;
+    homeLetters = [];
+    homeIdx = 0;
+    setupCurrentPhrase();
+  }
+
+  screen = "play";
+  startTime = 0;
+  elapsedMs = 0;
+  if (timerId !== null) window.clearInterval(timerId);
+  timerId = window.setInterval(() => {
+    if (screen === "play" && startTime > 0) {
+      elapsedMs = performance.now() - startTime;
+      if (isTimedMode() && elapsedMs >= settings.timeLimitMinutes * 60 * 1000) {
+        finishGame();
+        return;
+      }
+      if (isTimedMode()) {
+        checkHalfwayAvatarReaction();
+      }
+      const timerEl = document.querySelector("#live-timer");
+      if (timerEl) timerEl.textContent = getDisplayTimerText();
+    }
+  }, 200);
+
+  startCountdown();
+}
+
+function getRabProfile(lessonNumber: number): {
+  convertMode: ConvertMode;
+  backspaceMode: BackspaceMode;
+  requireBackspace: boolean;
+} {
+  if (lessonNumber <= 4) {
+    return { convertMode: "none", backspaceMode: "once", requireBackspace: false };
+  }
+  if (lessonNumber === 5) {
+    return { convertMode: "space", backspaceMode: "once", requireBackspace: false };
+  }
+  return { convertMode: "space-enter", backspaceMode: "once", requireBackspace: false };
+}
+
+function usesUserSettings(): boolean {
+  if (activeRabLesson) return false;
+  return !isHomeMode(settings.difficulty);
+}
+
+function getActiveConvertMode(): ConvertMode {
+  if (activeRabLesson) return getRabProfile(activeRabLesson.number).convertMode;
+  return usesUserSettings() ? settings.convertMode : "none";
+}
+
+function getActiveBackspaceMode(): BackspaceMode {
+  if (activeRabLesson) return getRabProfile(activeRabLesson.number).backspaceMode;
+  return usesUserSettings() ? settings.backspaceMode : "once";
+}
+
+function backspaceModeLabel(mode: BackspaceMode): string {
+  switch (mode) {
+    case "none":
+      return "なし";
+    case "once":
+      return "1回";
+    case "all":
+      return "回数分";
+  }
+}
+
+function isBackspaceRequired(): boolean {
+  if (activeRabLesson) return getRabProfile(activeRabLesson.number).requireBackspace;
+  if (!usesUserSettings()) return false;
+  return settings.backspaceMode !== "none";
+}
+
+function maxConvertSkipLabel(skip: GameSettings["maxConvertSkip"]): string {
+  if (skip >= 99) return "無制限";
+  if (skip === 0) return "毎回";
+  return `${skip}文節`;
+}
+
+function getActiveMaxConvertSkip(): number {
+  if (activeRabLesson) return 99;
+  return usesUserSettings() ? settings.maxConvertSkip : 99;
+}
+
+function setupCurrentPhrase() {
+  const phrase = queue[phraseIdx];
+  session = new ImeSession(phrase.chunks, getActiveConvertMode(), getActiveMaxConvertSkip());
+  wrongBuffer = "";
+  missCountedAtPos = false;
+  feedbackMessage = "";
+}
+
+function advancePhrase() {
+  stats.phrasesCompleted += 1;
+  phraseIdx += 1;
+  sound.phraseClear();
+  avatarOnWordComplete();
+
+  if (isTimedMode() || isEndlessMode()) {
+    appendMorePhrasesIfNeeded();
+    setupCurrentPhrase();
+    render();
+    return;
+  }
+
+  if (phraseIdx >= queue.length) {
+    finishGame();
+    return;
+  }
+
+  setupCurrentPhrase();
+  checkHalfwayAvatarReaction();
+  render();
+}
+
+function finishGame() {
+  stopCountdown();
+  if (timerId !== null) {
+    window.clearInterval(timerId);
+    timerId = null;
+  }
+  stats.elapsedMs = startTime > 0 ? performance.now() - startTime : 0;
+  elapsedMs = stats.elapsedMs;
+  screen = "result";
+
+  if (activeRabLesson) {
+    markRabCleared(activeRabLesson.number);
+  }
+
+  const { kpm, accuracy, score, isPerfect } = computeMetrics();
+  if (isPerfect || score >= 95) {
+    sound.perfect();
+  } else {
+    sound.finish();
+  }
+  avatarOnSessionComplete(accuracy, score);
+  saveHighScore({
+    score,
+    kpm,
+    accuracy,
+    difficulty: settings.difficulty,
+    convertMode: settings.convertMode,
+    questionCount: settings.questionCount,
+    date: new Date().toLocaleDateString("ja-JP"),
+  });
+
+  if (settings.personalTrainerEnabled && !demoActive && stats.totalKeys > 0) {
+    const now = new Date();
+    const dateLabel = `${now.getMonth() + 1}/${now.getDate()} ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+    const modeName = activeRabLesson
+      ? `基礎練習 ${String(activeRabLesson.number).padStart(2, "0")}`
+      : difficultyLabel(settings.difficulty);
+    appendTrainerRecord({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: Date.now(),
+      dateLabel,
+      modeLabel: modeName,
+      difficulty: settings.difficulty,
+      convertMode: getActiveConvertMode(),
+      score,
+      kpm,
+      accuracy,
+      totalKeys: stats.totalKeys,
+      missKeys: stats.missKeys,
+      convertMisses: stats.convertMisses,
+      enterMisses: stats.enterMisses,
+      phrasesCompleted: stats.phrasesCompleted,
+      elapsedMs: stats.elapsedMs,
+      missedCharCounts: { ...stats.missedCharCounts },
+    });
+  }
+
+  render();
+}
+
+function getSpeedTargetKpm(): number {
+  if (activeRabLesson) return 60;
+  switch (settings.difficulty) {
+    case "home-mid":
+    case "home-upper":
+    case "home-lower":
+    case "home-all":
+    case "aiueo":
+    case "sokuon":
+    case "katakana-choon":
+    case "word":
+    case "easy":
+      return 80;
+    case "normal":
+      return 220;
+    case "hard":
+      // 上級: 時間制限ありは上限目安 300 KPM、時間制限なし（問題数モード）は 260 KPM
+      return isTimedMode() ? 300 : 260;
+  }
+}
+
+function computeMetrics() {
+  const minutes = Math.max(stats.elapsedMs / 60000, 1 / 60);
+  const kpm = Math.round(stats.correctKeys / minutes);
+  const accuracy =
+    stats.totalKeys > 0
+      ? Math.round((stats.correctKeys / stats.totalKeys) * 1000) / 10
+      : 100;
+  const targetKpm = getSpeedTargetKpm();
+  const accuracyScore = Math.round((accuracy / 100) * 60);
+  const speedRatio = Math.min(1, kpm / targetKpm);
+  const speedScore = Math.round(speedRatio * 40);
+  const score = Math.min(100, accuracyScore + speedScore);
+  const isNoMiss =
+    stats.totalKeys > 0 &&
+    stats.missKeys === 0 &&
+    stats.convertMisses === 0 &&
+    stats.enterMisses === 0;
+  const isPerfect = score === 100;
+  return { kpm, accuracy, score, accuracyScore, speedScore, targetKpm, isNoMiss, isPerfect };
+}
+
+function avatarModeLabel(mode: AvatarDisplayMode): string {
+  switch (mode) {
+    case "both":
+      return "すべて表示";
+    case "no-title":
+      return "タイトル非表示";
+    case "no-play":
+      return "プレイ中非表示";
+    case "off":
+      return "非表示";
+  }
+}
+
+function getPreferredAvatarCrop(): "bust" | "full" {
+  if (screen === "play") return "bust";
+  return window.innerWidth >= 1220 ? "full" : "bust";
+}
+
+function resetAvatarSlotInlinePosition(el: HTMLElement | null) {
+  if (!el) return;
+  el.style.left = "";
+  el.style.right = "";
+  el.style.top = "";
+  el.style.bottom = "";
+  el.style.width = "";
+  el.style.height = "";
+  el.style.transform = "";
+}
+
+function positionAvatarsForCurrentScreen() {
+  const stage = document.getElementById("avatar-stage");
+  const leftSlot = document.getElementById("avatar-slot-left");
+  const rightSlot = document.getElementById("avatar-slot-right");
+  if (!stage || !leftSlot || !rightSlot) return;
+
+  if (settings.avatarMode === "off") {
+    resetAvatarSlotInlinePosition(leftSlot);
+    resetAvatarSlotInlinePosition(rightSlot);
+    stage.classList.remove("avatar-stage-no-space");
+    return;
+  }
+
+  // 1) プレイ画面：キーボードボックスの内側コーナーへバストアップ配置
+  if (screen === "play") {
+    stage.classList.remove("avatar-stage-no-space");
+    if (settings.avatarMode === "no-play") {
+      resetAvatarSlotInlinePosition(leftSlot);
+      resetAvatarSlotInlinePosition(rightSlot);
+      return;
+    }
+    const kb = app.querySelector<HTMLElement>(".keyboard");
+    if (!kb) return;
+    const rect = kb.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const h = Math.round(Math.max(88, Math.min(rect.height * 0.86, 175)));
+    const w = Math.round(h * 0.82);
+    const top = Math.round(rect.bottom - h - 4);
+    const padX = Math.round(Math.max(4, rect.width * 0.01));
+
+    leftSlot.style.left = `${Math.round(rect.left + padX)}px`;
+    leftSlot.style.right = "auto";
+    leftSlot.style.top = `${top}px`;
+    leftSlot.style.bottom = "auto";
+    leftSlot.style.width = `${w}px`;
+    leftSlot.style.height = `${h}px`;
+    leftSlot.style.transform = "none";
+
+    rightSlot.style.left = `${Math.round(rect.right - w - padX)}px`;
+    rightSlot.style.right = "auto";
+    rightSlot.style.top = `${top}px`;
+    rightSlot.style.bottom = "auto";
+    rightSlot.style.width = `${w}px`;
+    rightSlot.style.height = `${h}px`;
+    rightSlot.style.transform = "none";
+    return;
+  }
+
+  // 2) タイトル画面・リザルト画面など：中央カード（.card）の外側余白に被らないよう自動配置
+  const card = app.querySelector<HTMLElement>(".card");
+  if (!card) return;
+  const cardRect = card.getBoundingClientRect();
+  const leftMargin = Math.floor(cardRect.left) - 10;
+  const rightMargin = Math.floor(window.innerWidth - cardRect.right) - 10;
+
+  if (screen === "title") {
+    // 左側余白に男性（左・奥・少し背が高め）と女性（右・手前）を離して配置
+    if (leftMargin < 120) {
+      stage.classList.add("avatar-stage-no-space");
+      return;
+    }
+    stage.classList.remove("avatar-stage-no-space");
+
+    const crop = getPreferredAvatarCrop();
+    const aspect = crop === "full" ? 1.6 : 1.22;
+    // 2人の合計幅 = 1人幅 * (1 + spacingRatio) が leftMargin に収まるように算出
+    const spacingRatio = 0.64; // ほどよく離して2人の顔がしっかり見える間隔
+    const maxWByMargin = Math.floor(leftMargin / (1 + spacingRatio));
+    const maxWByHeight = Math.floor((window.innerHeight * 0.56) / aspect);
+    const w = Math.max(76, Math.min(maxWByMargin, maxWByHeight, 175));
+    const h = Math.round(w * aspect);
+    const gapX = Math.round(w * spacingRatio);
+    const totalDuoW = w + gapX;
+    const baseLeft = Math.max(4, Math.floor((leftMargin - totalDuoW) / 2));
+    const bottomPx = 8;
+
+    // 男性（奥側・左・少し背が高め）
+    rightSlot.style.left = `${baseLeft}px`;
+    rightSlot.style.right = "auto";
+    rightSlot.style.top = "auto";
+    rightSlot.style.bottom = `${bottomPx}px`;
+    rightSlot.style.width = `${w}px`;
+    rightSlot.style.height = `${h}px`;
+    rightSlot.style.transform = "scale(1.08)";
+    rightSlot.style.transformOrigin = "bottom center";
+
+    // 女性（手前・右隣に少し離す）
+    leftSlot.style.left = `${baseLeft + gapX}px`;
+    leftSlot.style.right = "auto";
+    leftSlot.style.top = "auto";
+    leftSlot.style.bottom = `${bottomPx}px`;
+    leftSlot.style.width = `${w}px`;
+    leftSlot.style.height = `${h}px`;
+    leftSlot.style.transform = "none";
+    return;
+  }
+
+  // リザルト画面等：左右それぞれの余白に1体ずつ、カードに被らないよう配置
+  const sideMargin = Math.min(leftMargin, rightMargin);
+  if (sideMargin < 92) {
+    stage.classList.add("avatar-stage-no-space");
+    return;
+  }
+  stage.classList.remove("avatar-stage-no-space");
+
+  const crop = getPreferredAvatarCrop();
+  const aspect = crop === "full" ? 1.6 : 1.22;
+  const maxWByHeight = Math.floor((window.innerHeight * 0.58) / aspect);
+  const w = Math.max(84, Math.min(sideMargin - 6, maxWByHeight, 220));
+  const h = Math.round(w * aspect);
+  const leftX = Math.max(4, Math.floor((leftMargin - w) / 2));
+  const rightX = Math.max(4, Math.floor((rightMargin - w) / 2));
+  const bottomPx = 8;
+
+  leftSlot.style.left = `${leftX}px`;
+  leftSlot.style.right = "auto";
+  leftSlot.style.top = "auto";
+  leftSlot.style.bottom = `${bottomPx}px`;
+  leftSlot.style.width = `${w}px`;
+  leftSlot.style.height = `${h}px`;
+  leftSlot.style.transform = "none";
+
+  rightSlot.style.left = "auto";
+  rightSlot.style.right = `${rightX}px`;
+  rightSlot.style.top = "auto";
+  rightSlot.style.bottom = `${bottomPx}px`;
+  rightSlot.style.width = `${w}px`;
+  rightSlot.style.height = `${h}px`;
+  rightSlot.style.transform = "none";
+}
+
+function syncAvatarStage() {
+  const stage = document.getElementById("avatar-stage");
+  const leftSlot = document.getElementById("avatar-slot-left");
+  const rightSlot = document.getElementById("avatar-slot-right");
+  if (!stage || !leftSlot || !rightSlot) return;
+
+  const enabled = settings.avatarMode !== "off";
+  const crop = getPreferredAvatarCrop();
+
+  stage.classList.toggle("avatar-stage-hidden", !enabled);
+  leftSlot.classList.toggle("avatar-slot-hidden", !enabled);
+  rightSlot.classList.toggle("avatar-slot-hidden", !enabled);
+
+  if (enabled && !leftAvatar) {
+    leftAvatar = new FemaleAvatar({
+      container: leftSlot,
+      assetBasePath: "/avatar",
+      cropMode: crop,
+      trackMouse: true,
+      flipX: true,
+    });
+  } else if (!enabled && leftAvatar) {
+    leftAvatar.destroy();
+    leftAvatar = null;
+  } else if (leftAvatar) {
+    leftAvatar.setCropMode(crop);
+  }
+
+  if (enabled && !rightAvatar) {
+    rightAvatar = new MaleAvatar({
+      container: rightSlot,
+      assetBasePath: "/avatar-2",
+      cropMode: crop,
+      trackMouse: true,
+      flipX: false,
+    });
+  } else if (!enabled && rightAvatar) {
+    rightAvatar.destroy();
+    rightAvatar = null;
+  } else if (rightAvatar) {
+    rightAvatar.setCropMode(crop);
+  }
+
+  syncAvatarScreenAppearance();
+}
+
+function avatarLookAtKey(rawKey: string) {
+  if (screen !== "play") return;
+  const k = rawKey === " " ? "space" : rawKey.toLowerCase();
+  const keyEl = app.querySelector<HTMLElement>(`.keyboard .kb-key[data-key="${CSS.escape(k)}"]`);
+  if (!keyEl) return;
+  const rect = keyEl.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const cx = rect.left + rect.width * 0.5;
+  const cy = rect.top + rect.height * 0.5;
+  leftAvatar?.lookAtClientPoint(cx, cy);
+  rightAvatar?.lookAtClientPoint(cx, cy);
+}
+
+function syncAvatarScreenAppearance() {
+  const stage = document.getElementById("avatar-stage");
+  if (!stage) return;
+  const isTitleScreen = screen === "title";
+  const isPlayScreen = screen === "play";
+  const hideForTrainerDetail = screen === "trainer" && loadTrainerHistory().length > 0;
+  const hideForTitle = settings.avatarMode === "no-title" && isTitleScreen;
+  const hideForPlay = settings.avatarMode === "no-play";
+  const dimmed = screen === "settings" || screen === "editor" || screen === "trainer";
+  stage.classList.toggle("avatar-stage-dimmed", dimmed);
+  stage.classList.toggle("avatar-stage-title-duo", isTitleScreen);
+  stage.classList.toggle("avatar-stage-play-kb", isPlayScreen);
+  stage.classList.toggle(
+    "avatar-stage-trainer-hide",
+    hideForTrainerDetail || hideForTitle || hideForPlay
+  );
+
+  // プレイ中はバストアップ固定＆マウス追従OFF（押されたキーの位置を見る）
+  const crop = getPreferredAvatarCrop();
+  leftAvatar?.setCropMode(crop);
+  rightAvatar?.setCropMode(crop);
+  leftAvatar?.setTrackMouse(!isPlayScreen);
+  rightAvatar?.setTrackMouse(!isPlayScreen);
+
+  // タイトル画面では2人とも左側に並ぶため、男性キャラも中央（右）向きに合わせる
+  leftAvatar?.setFlipX(true);
+  rightAvatar?.setFlipX(isTitleScreen);
+
+  const state = isPlayScreen ? "play" : screen === "result" ? "result" : "title";
+  leftAvatar?.setScreenState(state);
+  rightAvatar?.setScreenState(state);
+
+  const screenChanged = lastAvatarScreen !== null && lastAvatarScreen !== screen;
+  lastAvatarScreen = screen;
+
+  if (screenChanged) {
+    if (avatarTransitionRaf1 !== null) cancelAnimationFrame(avatarTransitionRaf1);
+    if (avatarTransitionRaf2 !== null) cancelAnimationFrame(avatarTransitionRaf2);
+    stage.classList.add("avatar-stage-switching");
+  }
+
+  positionAvatarsForCurrentScreen();
+  if (screenChanged) {
+    avatarTransitionRaf1 = requestAnimationFrame(() => {
+      positionAvatarsForCurrentScreen();
+      avatarTransitionRaf2 = requestAnimationFrame(() => {
+        stage.classList.remove("avatar-stage-switching");
+      });
+    });
+  } else {
+    requestAnimationFrame(() => positionAvatarsForCurrentScreen());
+  }
+}
+
+function destroyTrainerAvatars() {
+  if (trainerAvatarMotionTimer !== null) {
+    window.clearInterval(trainerAvatarMotionTimer);
+    trainerAvatarMotionTimer = null;
+  }
+  if (trainerFemaleAvatar) {
+    trainerFemaleAvatar.destroy();
+    trainerFemaleAvatar = null;
+  }
+  if (trainerMaleAvatar) {
+    trainerMaleAvatar.destroy();
+    trainerMaleAvatar = null;
+  }
+}
+
+function mountTrainerPanelAvatars() {
+  destroyTrainerAvatars();
+  if (settings.avatarMode === "off") return;
+
+  const praiseSlot = document.getElementById("trainer-praise-avatar");
+  const adviceSlot = document.getElementById("trainer-advice-avatar");
+
+  if (praiseSlot) {
+    trainerFemaleAvatar = new FemaleAvatar({
+      container: praiseSlot,
+      assetBasePath: "/avatar",
+      cropMode: "bust",
+      trackMouse: true,
+      flipX: false,
+    });
+    trainerFemaleAvatar.setScreenState("result");
+    trainerFemaleAvatar.setExpression("happy", 3600);
+    window.setTimeout(() => {
+      trainerFemaleAvatar?.playGanbatte(2200);
+    }, 350);
+  }
+
+  if (adviceSlot) {
+    trainerMaleAvatar = new MaleAvatar({
+      container: adviceSlot,
+      assetBasePath: "/avatar-2",
+      cropMode: "bust",
+      trackMouse: true,
+      flipX: false,
+    });
+    trainerMaleAvatar.setScreenState("title");
+    window.setTimeout(() => {
+      trainerMaleAvatar?.playAdvice(2800);
+    }, 300);
+  }
+
+  trainerAvatarMotionTimer = window.setInterval(() => {
+    if (screen !== "trainer") {
+      destroyTrainerAvatars();
+      return;
+    }
+    if (trainerFemaleAvatar) {
+      if (Math.random() < 0.8) {
+        trainerFemaleAvatar.playGanbatte(2100);
+      } else {
+        trainerFemaleAvatar.setExpression("happy", 2600);
+      }
+    }
+    if (trainerMaleAvatar) {
+      trainerMaleAvatar.playAdvice(2400);
+    }
+  }, 3600);
+}
+
+function stopAvatarIdleMotion() {
+  if (avatarIdleMotionTimer !== null) {
+    window.clearTimeout(avatarIdleMotionTimer);
+    avatarIdleMotionTimer = null;
+  }
+  if (avatarIdleSubTimer !== null) {
+    window.clearTimeout(avatarIdleSubTimer);
+    avatarIdleSubTimer = null;
+  }
+}
+
+function triggerFemaleIdleMotion() {
+  if (!leftAvatar) return;
+  const r = Math.random();
+  if (r < 0.55) leftAvatar.playGanbatte(1800);
+  else leftAvatar.setExpression("happy", 2400);
+}
+
+function triggerMaleIdleMotion() {
+  if (!rightAvatar) return;
+  // 耳デカ手品は 0.1% の超レアモーション
+  if (Math.random() < 0.001) {
+    rightAvatar.playBigEar(2400);
+    return;
+  }
+  const r = Math.random();
+  if (r < 0.45) rightAvatar.playGanbatte(1800);
+  else if (r < 0.8) rightAvatar.playAdvice(2200);
+  else rightAvatar.setExpression("happy", 2400);
+}
+
+function startAvatarIdleMotion() {
+  stopAvatarIdleMotion();
+
+  const scheduleNext = () => {
+    const delayMs = 8000 + Math.floor(Math.random() * 9000); // 8〜17秒のランダム間隔
+    avatarIdleMotionTimer = window.setTimeout(() => {
+      if (
+        !exitingApp &&
+        screen === "title" &&
+        !demoActive &&
+        settings.avatarMode !== "off" &&
+        settings.avatarMode !== "no-title"
+      ) {
+        if (leftAvatar && rightAvatar) {
+          // 0.1% の超レア枠で男性の耳デカ手品が発生
+          if (Math.random() < 0.001) {
+            rightAvatar.playBigEar(2400);
+          } else {
+            const pattern = Math.random();
+            if (pattern < 0.25) {
+              // 息ぴったり同期モーション
+              if (Math.random() < 0.65) {
+                leftAvatar.playGanbatte(1800);
+                rightAvatar.playGanbatte(1800);
+              } else {
+                leftAvatar.setExpression("happy", 2400);
+                rightAvatar.setExpression("happy", 2400);
+              }
+            } else if (pattern < 0.6) {
+              // 少しタイミングをずらして2人が動く（250〜650ms差）
+              const femaleFirst = Math.random() < 0.5;
+              const staggerMs = 250 + Math.floor(Math.random() * 400);
+              const sameMotion = Math.random() < 0.6;
+              if (sameMotion) {
+                const useGanbatte = Math.random() < 0.65;
+                const first = femaleFirst ? leftAvatar : rightAvatar;
+                const second = femaleFirst ? rightAvatar : leftAvatar;
+                if (useGanbatte) first.playGanbatte(1800);
+                else first.setExpression("happy", 2400);
+                avatarIdleSubTimer = window.setTimeout(() => {
+                  if (exitingApp || screen !== "title" || demoActive) return;
+                  if (useGanbatte) second.playGanbatte(1800);
+                  else second.setExpression("happy", 2400);
+                }, staggerMs);
+              } else {
+                if (femaleFirst) {
+                  triggerFemaleIdleMotion();
+                  avatarIdleSubTimer = window.setTimeout(() => {
+                    if (!exitingApp && screen === "title" && !demoActive) triggerMaleIdleMotion();
+                  }, staggerMs);
+                } else {
+                  triggerMaleIdleMotion();
+                  avatarIdleSubTimer = window.setTimeout(() => {
+                    if (!exitingApp && screen === "title" && !demoActive) triggerFemaleIdleMotion();
+                  }, staggerMs);
+                }
+              }
+            } else {
+              // 片方だけ気ままに動く
+              if (Math.random() < 0.5) triggerFemaleIdleMotion();
+              else triggerMaleIdleMotion();
+            }
+          }
+        } else if (leftAvatar) {
+          triggerFemaleIdleMotion();
+        } else if (rightAvatar) {
+          triggerMaleIdleMotion();
+        }
+      }
+      scheduleNext();
+    }, delayMs);
+  };
+
+  scheduleNext();
+}
+
+function clearAvatarLightPassTimers() {
+  for (const id of avatarLightPassTimers) {
+    window.clearTimeout(id);
+  }
+  avatarLightPassTimers = [];
+}
+
+function avatarPlayLightPass(direction: "left-to-right" | "right-to-left") {
+  clearAvatarLightPassTimers();
+  if (direction === "left-to-right") {
+    if (leftAvatar && rightAvatar) {
+      leftAvatar.playThumbsUpBlow();
+      avatarLightPassTimers.push(
+        window.setTimeout(() => {
+          rightAvatar?.playReceiveLight();
+        }, 1550)
+      );
+    } else {
+      leftAvatar?.playThumbsUpBlow();
+      rightAvatar?.playSendLight();
+    }
+  } else {
+    if (rightAvatar && leftAvatar) {
+      rightAvatar.playSendLight();
+      avatarLightPassTimers.push(
+        window.setTimeout(() => {
+          leftAvatar?.playReceiveLight();
+        }, 1550)
+      );
+    } else {
+      rightAvatar?.playSendLight();
+      leftAvatar?.playThumbsUpBlow();
+    }
+  }
+}
+
+function avatarPlayLightRally() {
+  clearAvatarLightPassTimers();
+  if (leftAvatar && rightAvatar) {
+    // 1. 女性（左）→ 男性（右）へ光を飛ばして受け取る
+    leftAvatar.playThumbsUpBlow();
+    avatarLightPassTimers.push(
+      window.setTimeout(() => {
+        if (screen !== "play") return;
+        rightAvatar?.playReceiveLight();
+      }, 1550)
+    );
+    // 2. 続けて男性（右）→ 女性（左）へ光を飛ばし返して受け取る
+    avatarLightPassTimers.push(
+      window.setTimeout(() => {
+        if (screen !== "play") return;
+        rightAvatar?.playSendLight();
+      }, 3200)
+    );
+    avatarLightPassTimers.push(
+      window.setTimeout(() => {
+        if (screen !== "play") return;
+        leftAvatar?.playReceiveLight();
+      }, 4750)
+    );
+  } else {
+    leftAvatar?.playThumbsUpBlow();
+    rightAvatar?.playSendLight();
+  }
+}
+
+function avatarOnKeyHit() {
+  avatarCombo += 1;
+  leftAvatar?.onKeyHit(avatarCombo);
+  rightAvatar?.onKeyHit(avatarCombo);
+}
+
+function avatarOnKeyMiss() {
+  avatarCombo = 0;
+  leftAvatar?.onKeyMiss();
+  rightAvatar?.onKeyMiss();
+}
+
+function avatarOnWordComplete() {
+  leftAvatar?.onWordComplete();
+  rightAvatar?.onWordComplete();
+}
+
+function avatarOnCountdownStart() {
+  avatarCombo = 0;
+  leftAvatar?.playGanbatte(1600);
+  rightAvatar?.playGanbatte(1600);
+}
+
+function avatarOnSessionComplete(accuracy: number, score: number) {
+  leftAvatar?.onSessionComplete(accuracy);
+  rightAvatar?.onSessionComplete(accuracy);
+  if (score >= 95 && leftAvatar && rightAvatar) {
+    window.setTimeout(() => {
+      if (screen === "result") {
+        avatarPlayLightPass("right-to-left");
+      }
+    }, 900);
+  }
+}
+
+function checkHalfwayAvatarReaction() {
+  if (halfwayTriggered || demoActive || screen !== "play") return;
+  if (settings.avatarMode === "off") return;
+
+  let reached = false;
+  if (isTimedMode()) {
+    const halfMs = (settings.timeLimitMinutes * 60 * 1000) / 2;
+    reached = startTime > 0 && elapsedMs >= halfMs;
+  } else if (!activeRabLesson && isHomeMode(settings.difficulty)) {
+    reached = homeLetters.length > 1 && homeIdx >= Math.ceil(homeLetters.length / 2);
+  } else if (!isEndlessMode()) {
+    reached = queue.length > 1 && phraseIdx >= Math.ceil(queue.length / 2);
+  }
+
+  if (!reached) return;
+  halfwayTriggered = true;
+
+  const { score, isPerfect } = computeMetrics();
+  if (isPerfect) {
+    avatarPlayLightRally();
+  } else if (score >= 85) {
+    avatarPlayLightPass(Math.random() < 0.5 ? "left-to-right" : "right-to-left");
+  } else {
+    leftAvatar?.playGanbatte(1800);
+    rightAvatar?.playGanbatte(1800);
+  }
+}
+
+function triggerFlash(kind: "miss" | "convert" | "f7" | "f10") {
+  if (kind === "miss") {
+    avatarOnKeyMiss();
+  }
+  stageFlash = kind === "f7" || kind === "f10" ? "convert" : kind;
+  const stageEl = document.querySelector(".stage");
+  if (stageEl) {
+    stageEl.classList.remove("flash-miss", "flash-convert", "flash-f7", "flash-f10");
+    void (stageEl as HTMLElement).offsetWidth;
+    const isSpecial = kind === "f7" || kind === "f10";
+    const cls =
+      kind === "miss"
+        ? "flash-miss"
+        : kind === "f7"
+          ? "flash-f7"
+          : kind === "f10"
+            ? "flash-f10"
+            : "flash-convert";
+    stageEl.classList.add(cls);
+
+    if (isSpecial) {
+      const burst = document.createElement("div");
+      burst.className = kind === "f10" ? "f7-burst f10-burst" : "f7-burst";
+      burst.textContent =
+        kind === "f10" ? "✨ F10 半角英数変換！ ✨" : "✨ F7 カタカナ変換！ ✨";
+      stageEl.appendChild(burst);
+      window.setTimeout(() => burst.remove(), 950);
+    }
+
+    if (stageFlashTimer !== null) {
+      window.clearTimeout(stageFlashTimer);
+    }
+    stageFlashTimer = window.setTimeout(() => {
+      stageFlash = "";
+      stageFlashTimer = null;
+      const currentStage = document.querySelector(".stage");
+      currentStage?.classList.remove("flash-miss", "flash-convert", "flash-f7", "flash-f10");
+    }, isSpecial ? 850 : 180);
+  }
+}
+
+let fullscreenActive = false;
+let updateStatus = "";
+let checkingUpdate = false;
+
+async function exitApp() {
+  if (exitingApp) return;
+  exitingApp = true;
+  stopAvatarIdleMotion();
+  clearAvatarLightPassTimers();
+
+  const stage = document.getElementById("avatar-stage");
+  const avatarVisibleNow =
+    settings.avatarMode !== "off" &&
+    settings.avatarMode !== "no-play" &&
+    !(settings.avatarMode === "no-title" && screen === "title") &&
+    !stage?.classList.contains("avatar-stage-no-space") &&
+    Boolean(leftAvatar || rightAvatar);
+
+  if (avatarVisibleNow) {
+    // バイバイを長めに再生し、待機モーションへ戻る前にそのままウィンドウを閉じる
+    leftAvatar?.playBye(2600);
+    rightAvatar?.playBye(2600);
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 1250));
+  }
+
+  try {
+    await exit(0);
+  } catch {
+    window.close();
+  }
+}
+
+async function checkForAppUpdate(manual: boolean) {
+  if (checkingUpdate) return;
+  checkingUpdate = true;
+  if (manual) {
+    updateStatus = "更新を確認中...";
+    if (screen === "settings") render();
+  }
+
+  try {
+    const update = await check();
+    if (!update) {
+      if (manual) {
+        updateStatus = `最新バージョンです（v${pkg.version}）`;
+        if (screen === "settings") render();
+      }
+      return;
+    }
+
+    const ok = window.confirm(
+      `新しいバージョン v${update.version} が見つかりました。\n今すぐダウンロードして更新しますか？`
+    );
+    if (!ok) {
+      if (manual) {
+        updateStatus = `v${update.version} の更新が利用可能です`;
+        if (screen === "settings") render();
+      }
+      return;
+    }
+
+    updateStatus = `v${update.version} をダウンロード中...`;
+    if (screen === "settings") render();
+    await update.downloadAndInstall();
+    await relaunch();
+  } catch {
+    if (manual) {
+      updateStatus = "更新確認に失敗しました（ネットワーク接続を確認してください）";
+      if (screen === "settings") render();
+    }
+  } finally {
+    checkingUpdate = false;
+  }
+}
+
+async function toggleFullscreen(forceState?: boolean) {
+  try {
+    const win = getCurrentWindow();
+    const current = await win.isFullscreen();
+    const next = typeof forceState === "boolean" ? forceState : !current;
+    await win.setFullscreen(next);
+    fullscreenActive = next;
+  } catch {
+    // ブラウザ実行時のフォールバック
+    if (document.fullscreenElement) {
+      await document.exitFullscreen().catch(() => {});
+      fullscreenActive = false;
+    } else if (forceState !== false) {
+      await document.documentElement.requestFullscreen().catch(() => {});
+      fullscreenActive = true;
+    }
+  }
+  const cb = document.querySelector<HTMLInputElement>("#toggle-fullscreen");
+  if (cb) cb.checked = fullscreenActive;
+}
+
+function stopDemoTimers() {
+  if (demoStepTimer !== null) {
+    window.clearTimeout(demoStepTimer);
+    demoStepTimer = null;
+  }
+}
+
+function clearIdleTimer() {
+  if (idleTimer !== null) {
+    window.clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+}
+
+function resetIdleTimer() {
+  clearIdleTimer();
+  if (screen === "title" && settings.demoEnabled && !demoActive) {
+    idleTimer = window.setTimeout(() => {
+      if (screen === "title" && settings.demoEnabled && !demoActive) {
+        startDemo();
+      }
+    }, settings.demoIdleMinutes * 60 * 1000);
+  }
+}
+
+function pickTypoChar(expected: string): string {
+  const lower = expected.toLowerCase();
+  const sides = QWERTY_SIDE_NEIGHBORS[lower];
+  const slips = QWERTY_COMMON_SLIPS[lower];
+  // 約 75% は左右の隣キー、約 25% は Z↔D などのよくある押し間違いパターン
+  if (slips && slips.length > 0 && (!sides || Math.random() < 0.25)) {
+    return slips[Math.floor(Math.random() * slips.length)];
+  }
+  if (sides && sides.length > 0) {
+    return sides[Math.floor(Math.random() * sides.length)];
+  }
+  const fallback = "asdfghjkl".replace(lower, "");
+  return fallback[Math.floor(Math.random() * fallback.length)] || "x";
+}
+
+function advanceDemoPhrase() {
+  stats.phrasesCompleted += 1;
+  phraseIdx += 1;
+  sound.phraseClear();
+  avatarOnWordComplete();
+  const pool = getPoolForDifficulty("word");
+  if (phraseIdx >= queue.length - 1 && pool.length > 0) {
+    queue.push(...shuffle(pool));
+  }
+  setupCurrentPhrase();
+  checkHalfwayAvatarReaction();
+  render();
+}
+
+function scheduleDemoStep(delayMs: number) {
+  stopDemoTimers();
+  if (!demoActive || screen !== "play") return;
+  demoStepTimer = window.setTimeout(() => {
+    stepDemo();
+  }, Math.max(30, Math.round(delayMs)));
+}
+
+function getTrainerDemoProfile(): { hasData: boolean; kpm: number; missRatePct: number } {
+  const history = loadTrainerHistory();
+  if (history.length === 0) {
+    return { hasData: false, kpm: 80, missRatePct: settings.demoTypoRate };
+  }
+  const analysis = analyzeTrainerHistory(history);
+  const totalMisses = history.reduce((sum, r) => sum + r.missKeys, 0);
+  const totalKeys = Math.max(1, analysis.totalKeys);
+  const missRatePct = Math.min(25, Math.round((totalMisses / totalKeys) * 1000) / 10);
+  return {
+    hasData: true,
+    kpm: Math.max(20, analysis.avgKpm),
+    missRatePct,
+  };
+}
+
+function getEffectiveDemoKpm(): number {
+  if (settings.demoSpeed === "trainer" && settings.personalTrainerEnabled) {
+    return getTrainerDemoProfile().kpm;
+  }
+  const key = settings.demoSpeed === "trainer" ? 2 : settings.demoSpeed;
+  return DEMO_SPEED_KPM[key] ?? 80;
+}
+
+function getEffectiveDemoTypoRate(): number {
+  if (settings.demoSpeed === "trainer" && settings.personalTrainerEnabled) {
+    return getTrainerDemoProfile().missRatePct;
+  }
+  return settings.demoTypoRate;
+}
+
+function kpmToSpeedTier(kpm: number): 1 | 2 | 3 | 4 | 5 {
+  if (kpm <= 70) return 1;
+  if (kpm <= 140) return 2;
+  if (kpm <= 235) return 3;
+  if (kpm <= 280) return 4;
+  return 5;
+}
+
+function demoKeyDelay(tier: 1 | 2 | 3 | 4 | 5, base: number): number {
+  // 速度が低いほど打鍵間隔のばらつきを大きくする（初心者らしい迷い・間を再現）
+  const ranges: Record<1 | 2 | 3 | 4 | 5, [number, number]> = {
+    1: [0.55, 1.75],
+    2: [0.65, 1.55],
+    3: [0.75, 1.35],
+    4: [0.84, 1.22],
+    5: [0.9, 1.12],
+  };
+  const [minMul, maxMul] = ranges[tier] ?? [0.75, 1.35];
+  let delay = base * (minMul + Math.random() * (maxMul - minMul));
+  // 低速時はときどきキーを探すような小さな間を入れる
+  if (tier <= 2 && Math.random() < 0.12) {
+    delay += base * (0.25 + Math.random() * 0.3);
+  }
+  return delay;
+}
+
+function demoSpeedLabel(speed: GameSettings["demoSpeed"]): string {
+  switch (speed) {
+    case 1:
+      return "基礎（60 KPM）";
+    case 2:
+      return "初級（80 KPM）";
+    case 3:
+      return "中級（220 KPM）";
+    case 4:
+      return "上級（260 KPM）";
+    case 5:
+      return "上級・時間（300 KPM）";
+    case "trainer": {
+      const prof = getTrainerDemoProfile();
+      return prof.hasData ? `自分の記録（${prof.kpm} KPM）` : "自分の記録（未記録）";
+    }
+  }
+}
+
+function rollDemoExtraMisses(tier: 1 | 2 | 3 | 4 | 5): number {
+  // 2回目以降の連続ミスでは追加誤入力をせず 1 文字だけにする
+  if (demoConsecutiveMissCount >= 2) return 0;
+  switch (tier) {
+    case 1:
+      return Math.random() < 0.2 ? 1 : 0;
+    case 2:
+      return Math.random() < 0.45 ? 1 : 0;
+    case 3:
+      return Math.random() < 0.7 ? 1 : 0;
+    case 4:
+      return Math.random() < 0.85 ? 1 : 0;
+    case 5:
+      return 1;
+  }
+}
+
+function stepDemo() {
+  if (!demoActive || screen !== "play" || !session) return;
+  const kpm = getEffectiveDemoKpm();
+  const tier = kpmToSpeedTier(kpm);
+  const base = Math.max(90, Math.round(60000 / kpm));
+  const typoRate = getEffectiveDemoTypoRate();
+  const jitter = () => demoKeyDelay(tier, base);
+
+  // 1) 誤入力バッファがある場合
+  if (wrongBuffer.length > 0) {
+    // ミス時BSが「回数分」かつ勢いでオーバーランが残っている場合は、本来次に打つはずだった正しい文字を勢いで入力する
+    if (demoExtraMissRemaining > 0 && demoOverrunChars.length > 0 && getActiveBackspaceMode() === "all") {
+      const overrunChar = demoOverrunChars[0];
+      demoOverrunChars = demoOverrunChars.slice(1);
+      wrongBuffer += overrunChar;
+      demoExtraMissRemaining -= 1;
+      sound.miss();
+      avatarLookAtKey(overrunChar);
+      feedbackMessage = "誤入力があります。Backspace で消してから続けてください";
+      render();
+      triggerFlash("miss");
+      if (demoExtraMissRemaining > 0 && demoOverrunChars.length > 0) {
+        // 勢いで打ち続けてしまうテンポ
+        scheduleDemoStep(base * (0.75 + Math.random() * 0.3));
+      } else {
+        // 連続ミスに気づいて一拍置いてから Backspace 修正へ
+        scheduleDemoStep(Math.max(400, base * 2.4) + Math.random() * 200);
+      }
+      return;
+    }
+
+    if (getActiveBackspaceMode() === "once") {
+      wrongBuffer = "";
+    } else {
+      wrongBuffer = wrongBuffer.slice(0, -1);
+    }
+    sound.keyTap();
+    feedbackMessage =
+      wrongBuffer.length > 0
+        ? `あと ${wrongBuffer.length} 回 Backspace で消してください`
+        : "";
+    render();
+    scheduleDemoStep(Math.max(75, base * 0.85));
+    return;
+  }
+
+  // 2) 変換可能なら Space で変換
+  const activeMode = getActiveConvertMode();
+  if (activeMode !== "none" && session.canConvertNow()) {
+    session.convertBuffer();
+    stats.totalKeys += 1;
+    stats.correctKeys += 1;
+    stats.convertCount += 1;
+    sound.convert();
+    if (session.isPhraseComplete) {
+      advanceDemoPhrase();
+      scheduleDemoStep(Math.max(420, base * 3.2));
+      return;
+    }
+    feedbackMessage = activeMode === "space-enter" ? "変換完了！ Enter で確定" : "";
+    render();
+    triggerFlash("convert");
+    scheduleDemoStep(base * 1.3);
+    return;
+  }
+
+  // 3) Enter 確定が必要なら Enter
+  if (activeMode === "space-enter" && session.canCommitNow()) {
+    session.commitBuffer();
+    stats.totalKeys += 1;
+    stats.correctKeys += 1;
+    sound.confirm();
+    if (session.isPhraseComplete) {
+      advanceDemoPhrase();
+      scheduleDemoStep(Math.max(420, base * 3.2));
+      return;
+    }
+    feedbackMessage = "";
+    render();
+    scheduleDemoStep(base * 1.2);
+    return;
+  }
+
+  // 4) 次の1文字を入力（設定された確率でタイポを発生させる）
+  const nextChar = session.getNextExpectedChar();
+  if (!nextChar) return;
+
+  const shouldTypo = typoRate > 0 && Math.random() * 100 < typoRate;
+
+  if (shouldTypo) {
+    const wrongChar = pickTypoChar(nextChar);
+    demoConsecutiveMissCount += 1;
+    stats.totalKeys += 1;
+    stats.missKeys += 1;
+    stats.missedCharCounts[nextChar] = (stats.missedCharCounts[nextChar] ?? 0) + 1;
+    if (isBackspaceRequired()) {
+      wrongBuffer = wrongChar;
+      feedbackMessage = "Backspace で誤入力を消してから続けてください";
+      if (getActiveBackspaceMode() === "all") {
+        demoOverrunChars = session.getRemainingRomaji().slice(1);
+        demoExtraMissRemaining =
+          demoOverrunChars.length > 0 ? rollDemoExtraMisses(tier) : 0;
+      } else {
+        demoOverrunChars = "";
+        demoExtraMissRemaining = 0;
+      }
+    } else {
+      demoOverrunChars = "";
+      demoExtraMissRemaining = 0;
+    }
+    sound.miss();
+    avatarLookAtKey(wrongChar);
+    render();
+    triggerFlash("miss");
+    if (demoExtraMissRemaining > 0 && demoOverrunChars.length > 0) {
+      // 高速入力の勢いで次の誤打鍵が続く
+      scheduleDemoStep(base * (0.75 + Math.random() * 0.3));
+    } else {
+      // タイポ後は「あっ」と気づいてから修正するまでの自然な間を空ける
+      scheduleDemoStep(Math.max(400, base * 2.4) + Math.random() * 200);
+    }
+    return;
+  }
+
+  session.inputChar(nextChar);
+  demoConsecutiveMissCount = 0;
+  stats.totalKeys += 1;
+  stats.correctKeys += 1;
+  missCountedAtPos = false;
+  feedbackMessage = "";
+  sound.keyTap();
+  avatarOnKeyHit();
+  avatarLookAtKey(nextChar);
+
+  if (session.isPhraseComplete) {
+    advanceDemoPhrase();
+    scheduleDemoStep(Math.max(420, base * 3.2));
+    return;
+  }
+
+  render();
+  scheduleDemoStep(jitter());
+}
+
+function startDemo(fromSettingsButton = false) {
+  clearIdleTimer();
+  stopDemoTimers();
+  stopCountdown();
+  demoPrevDifficulty = settings.difficulty;
+  settings.difficulty = "word";
+  activeRabLesson = null;
+  demoActive = true;
+  demoExtraMissRemaining = 0;
+  demoOverrunChars = "";
+  demoConsecutiveMissCount = 0;
+  demoStartedAt = performance.now();
+  demoMouseGraceMs = fromSettingsButton ? 2500 : 400;
+  demoLastMouseX = null;
+  demoLastMouseY = null;
+
+  stats = createEmptyStats();
+  feedbackMessage = "";
+  stageFlash = "";
+  sound.enabled = settings.soundEnabled;
+  sound.preload();
+
+  const pool = getPoolForDifficulty("word");
+  queue = pool.length > 0 ? shuffle(pool) : [];
+  phraseIdx = 0;
+  homeLetters = [];
+  homeIdx = 0;
+  setupCurrentPhrase();
+
+  screen = "play";
+  startTime = performance.now();
+  elapsedMs = 0;
+  if (timerId !== null) window.clearInterval(timerId);
+  timerId = window.setInterval(() => {
+    if (screen === "play" && demoActive) {
+      elapsedMs = performance.now() - startTime;
+      const timerEl = document.querySelector("#live-timer");
+      if (timerEl) timerEl.textContent = formatTime(elapsedMs);
+    }
+  }, 200);
+
+  render();
+  scheduleDemoStep(450);
+}
+
+function stopDemoAndReturnToTitle() {
+  if (!demoActive) return;
+  stopDemoTimers();
+  demoActive = false;
+  demoExtraMissRemaining = 0;
+  settings.difficulty = demoPrevDifficulty;
+  if (timerId !== null) {
+    window.clearInterval(timerId);
+    timerId = null;
+  }
+  screen = "title";
+  render();
+}
+
+function handleKeyDown(e: KeyboardEvent) {
+  if (demoActive) {
+    if (performance.now() - demoStartedAt >= 200) {
+      e.preventDefault();
+      stopDemoAndReturnToTitle();
+    }
+    return;
+  }
+
+  if (screen === "title") {
+    resetIdleTimer();
+  }
+
+  if (e.key === "F11" || e.code === "F11") {
+    e.preventDefault();
+    void toggleFullscreen();
+    return;
+  }
+
+  if (screen !== "play") return;
+
+  if (e.key === "Escape") {
+    e.preventDefault();
+    if (countdownStep !== null) {
+      stopCountdown();
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+      screen = "title";
+      render();
+      return;
+    }
+    if (isEndlessMode()) {
+      finishGame();
+      return;
+    }
+    if (timerId !== null) {
+      window.clearInterval(timerId);
+      timerId = null;
+    }
+    screen = "title";
+    render();
+    return;
+  }
+
+  // カウントダウン中はタイピング入力を無効化
+  if (countdownStep !== null) {
+    e.preventDefault();
+    return;
+  }
+
+  // 修飾キーなどは無視
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "Shift" || e.key === "CapsLock" || e.key === "Tab" || e.key === "Process") {
+    return;
+  }
+
+  // 最初の入力キーが押されたタイミングから時間・KPMの計測を開始する
+  if (startTime === 0) {
+    startTime = performance.now();
+  }
+
+  // プレイ中の視線を、押されたキーの位置へ向ける
+  avatarLookAtKey(e.code === "Space" ? " " : e.key);
+
+  // ホームポジション 1文字練習モード（変換・確定なし）
+  if (!activeRabLesson && isHomeMode(settings.difficulty)) {
+    if (e.key.length !== 1) return;
+    e.preventDefault();
+    const expected = homeLetters[homeIdx];
+    if (!expected) return;
+
+    stats.totalKeys += 1;
+    if (e.key.toLowerCase() === expected.toLowerCase()) {
+      stats.correctKeys += 1;
+      sound.keyTap();
+      avatarOnKeyHit();
+      homeIdx += 1;
+      stats.phrasesCompleted = homeIdx;
+      if (isTimedMode()) {
+        appendMoreHomeLettersIfNeeded();
+      } else if (homeIdx >= homeLetters.length) {
+        finishGame();
+        return;
+      }
+      checkHalfwayAvatarReaction();
+    } else {
+      stats.missKeys += 1;
+      stats.missedCharCounts[expected] = (stats.missedCharCounts[expected] ?? 0) + 1;
+      sound.miss();
+      triggerFlash("miss");
+    }
+    render();
+    return;
+  }
+
+  if (!session) return;
+
+  // Backspace キー: オプションに応じて1回で全消去 or 1文字ずつ消去
+  if (e.key === "Backspace") {
+    if (wrongBuffer.length > 0) {
+      e.preventDefault();
+      if (getActiveBackspaceMode() === "once") {
+        wrongBuffer = "";
+      } else {
+        wrongBuffer = wrongBuffer.slice(0, -1);
+      }
+      sound.keyTap();
+      feedbackMessage =
+        wrongBuffer.length > 0
+          ? `あと ${wrongBuffer.length} 回 Backspace で消してください`
+          : "";
+      render();
+    }
+    return;
+  }
+
+  // 誤入力がある間は Backspace 以外で進めない（2回目以降はノーカウント）
+  if (wrongBuffer.length > 0) {
+    if (e.key.length === 1 || e.key === " " || e.code === "Space" || e.key === "Enter") {
+      e.preventDefault();
+      if (e.key.length === 1 && e.key !== " ") {
+        wrongBuffer += e.key;
+      }
+      sound.miss();
+      triggerFlash("miss");
+      feedbackMessage = "誤入力があります。Backspace で消してから続けてください";
+      render();
+    }
+    return;
+  }
+
+  // 1) F7 キー（隠し機能）: 直前がカタカナ文節なら豪華演出付きで変換
+  if (e.key === "F7" || e.code === "F7") {
+    e.preventDefault();
+    const activeMode = getActiveConvertMode();
+    if (
+      activeMode !== "none" &&
+      session.canConvertNow() &&
+      session.bufferIsKatakanaOnly()
+    ) {
+      session.convertBuffer();
+      stats.totalKeys += 1;
+      stats.correctKeys += 1;
+      stats.convertCount += 1;
+      sound.katakanaBonus();
+      rightAvatar?.playBigEar(2400);
+      if (session.isPhraseComplete) {
+        advancePhrase();
+        triggerFlash("f7");
+        return;
+      }
+      feedbackMessage =
+        activeMode === "space-enter"
+          ? "✨ ナイス F7 変換！Enter で確定"
+          : "✨ ナイス F7 変換！";
+      render();
+      triggerFlash("f7");
+      return;
+    }
+    return;
+  }
+
+  // 1b) F10 キー（隠し機能）: 直前が半角英数文節なら豪華演出付きで変換
+  if (e.key === "F10" || e.code === "F10") {
+    e.preventDefault();
+    const activeMode = getActiveConvertMode();
+    if (
+      activeMode !== "none" &&
+      session.canConvertNow() &&
+      session.bufferIsAsciiOnly()
+    ) {
+      session.convertBuffer();
+      stats.totalKeys += 1;
+      stats.correctKeys += 1;
+      stats.convertCount += 1;
+      sound.katakanaBonus();
+      rightAvatar?.playBigEar(2400);
+      if (session.isPhraseComplete) {
+        advancePhrase();
+        triggerFlash("f10");
+        return;
+      }
+      feedbackMessage =
+        activeMode === "space-enter"
+          ? "✨ ナイス F10 変換！Enter で確定"
+          : "✨ ナイス F10 変換！";
+      render();
+      triggerFlash("f10");
+      return;
+    }
+    return;
+  }
+
+  // 2) Space キー: 文節境界 or 句読点直前 or 文末で、変換が必要なバッファがあれば変換
+  if (e.key === " " || e.code === "Space") {
+    e.preventDefault();
+    const activeMode = getActiveConvertMode();
+
+    if (activeMode === "none") {
+      return;
+    }
+
+    if (session.hasConverted()) {
+      // 変換済み（Enter 待ち）の状態で Space を2回連続で押したらアウト判定
+      if (session.allTyped || !session.hasUnconverted()) {
+        stats.totalKeys += 1;
+        if (session.allTyped) {
+          stats.enterMisses += 1;
+          feedbackMessage = "最後に Enter キーで確定しましょう";
+        } else {
+          stats.convertMisses += 1;
+          feedbackMessage = "Space の連続押しはNG！Enter で確定しましょう";
+        }
+        sound.miss();
+        triggerFlash("miss");
+        render();
+        return;
+      }
+      // 途中なら変換済みを自動確定して次の変換へ進む（実 IME 同様）
+      session.autoCommitConverted();
+    }
+
+    if (session.canConvertNow()) {
+      session.convertBuffer();
+      stats.totalKeys += 1;
+      stats.correctKeys += 1;
+      stats.convertCount += 1;
+      sound.convert();
+      triggerFlash("convert");
+      if (session.isPhraseComplete) {
+        advancePhrase();
+        return;
+      }
+      feedbackMessage =
+        activeMode === "space-enter"
+          ? "変換しました！Enter で確定"
+          : "変換しました！続きを入力できます";
+      render();
+      return;
+    }
+
+    if (session.bufferIsAllHiragana() && session.isAtBoundary()) {
+      session.convertHiraganaToAwaitingEnter();
+      stats.totalKeys += 1;
+      stats.correctKeys += 1;
+      sound.convert();
+      triggerFlash("convert");
+      feedbackMessage = session.allTyped
+        ? "最後に Enter キーで確定しましょう"
+        : "そのまま続きを入力できます";
+      render();
+      return;
+    }
+
+    // 打ち途中 or 未変換バッファなし
+    stats.totalKeys += 1;
+    stats.missKeys += 1;
+    sound.miss();
+    triggerFlash("miss");
+    feedbackMessage = session.isMidWord()
+      ? "まだ文節の途中です。打ち終わってから Space で変換できます"
+      : "まだ変換する文字がありません";
+    render();
+    return;
+  }
+
+  // 2) Enter キー: 変換済み（Space+Enterモード）の確定、またはひらがなのみバッファの直接確定
+  if (e.key === "Enter") {
+    e.preventDefault();
+
+    if (getActiveConvertMode() === "none") {
+      return;
+    }
+
+    if (session.canCommitNow()) {
+      session.commitBuffer();
+      stats.totalKeys += 1;
+      stats.correctKeys += 1;
+      sound.confirm();
+      triggerFlash("convert");
+      if (session.isPhraseComplete) {
+        advancePhrase();
+        return;
+      }
+      feedbackMessage = "確定しました！続きを入力してください";
+      render();
+      return;
+    }
+
+    if (session.canConvertNow()) {
+      stats.totalKeys += 1;
+      stats.convertMisses += 1;
+      sound.miss();
+      triggerFlash("miss");
+      feedbackMessage = "漢字などに変換するため、先に Space キーを押してください";
+      render();
+      return;
+    }
+
+    return;
+  }
+
+  // 3) 通常のローマ字入力
+  if (e.key.length !== 1) return;
+  e.preventDefault();
+
+  // 文節飛ばし上限に達していて、次に進む前に Space 変換が必要な場合
+  if (!session.allTyped && session.mustConvertBeforeNext()) {
+    stats.totalKeys += 1;
+    stats.convertMisses += 1;
+    feedbackMessage = "先に Space キーで変換してください！";
+    sound.miss();
+    triggerFlash("miss");
+    render();
+    return;
+  }
+
+  // 文末まで打ち終えていて未変換 / 変換済みが残っている場合
+  if (session.allTyped) {
+    stats.totalKeys += 1;
+    if (session.hasConverted()) {
+      stats.enterMisses += 1;
+      feedbackMessage = "最後に Enter キーで確定してください";
+    } else if (session.bufferNeedsConversion()) {
+      stats.convertMisses += 1;
+      feedbackMessage = "最後に Space キーで変換してください";
+    } else {
+      stats.enterMisses += 1;
+      feedbackMessage = "ひらがなのままなので Enter キーで確定してください";
+    }
+    sound.miss();
+    triggerFlash("miss");
+    render();
+    return;
+  }
+
+  const expected = session.getNextExpectedChar();
+  const result = session.inputChar(e.key);
+  stats.totalKeys += 1;
+
+  if (result === "hit") {
+    stats.correctKeys += 1;
+    missCountedAtPos = false;
+    sound.keyTap();
+    avatarOnKeyHit();
+    feedbackMessage = "";
+
+    if (session.isPhraseComplete) {
+      advancePhrase();
+      return;
+    }
+  } else {
+    if (!isBackspaceRequired()) {
+      // 講座モード（第01〜08講）: Backspace 不要、同一位置の連続ミスは最初の1回だけカウント
+      if (!missCountedAtPos) {
+        stats.missKeys += 1;
+        if (expected) {
+          stats.missedCharCounts[expected] = (stats.missedCharCounts[expected] ?? 0) + 1;
+        }
+        missCountedAtPos = true;
+      } else {
+        stats.totalKeys -= 1; // 2回目以降の連続ミスは総入力数にも含めない
+      }
+      sound.miss();
+      triggerFlash("miss");
+    } else {
+      // 文章入力のミス: 最初の1回だけカウントし、wrongBuffer に入れて Backspace 修正を必須にする
+      stats.missKeys += 1;
+      if (expected) {
+        stats.missedCharCounts[expected] = (stats.missedCharCounts[expected] ?? 0) + 1;
+      }
+      wrongBuffer = e.key;
+      feedbackMessage = "Backspace で誤入力を消してから続けてください";
+      sound.miss();
+      triggerFlash("miss");
+    }
+  }
+
+  render();
+}
+
+function formatTime(ms: number): string {
+  const sec = Math.floor(ms / 1000);
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function formatTimeLimitLabel(minutes: number): string {
+  if (minutes < 1) return `${Math.round(minutes * 60)}秒`;
+  return `${minutes}分間`;
+}
+
+function amountChipLabel(): string {
+  if (settings.timeLimitMinutes > 0) return formatTimeLimitLabel(settings.timeLimitMinutes);
+  if (settings.questionCount === 0) return "エンドレス";
+  return `${settings.questionCount}問`;
+}
+
+function cycleValue<T>(order: readonly T[], current: T, delta: 1 | -1): T {
+  const idx = order.indexOf(current);
+  const safeIdx = idx >= 0 ? idx : 0;
+  return order[(safeIdx + delta + order.length) % order.length];
+}
+
+function bindCycleControl(el: Element | null, onStep: (delta: 1 | -1) => void) {
+  if (!el) return;
+  el.addEventListener("click", () => onStep(1));
+  el.addEventListener("contextmenu", (ev) => {
+    ev.preventDefault();
+    onStep(-1);
+  });
+  el.addEventListener(
+    "wheel",
+    (ev) => {
+      const we = ev as WheelEvent;
+      if (we.deltaY === 0) return;
+      ev.preventDefault();
+      onStep(we.deltaY > 0 ? 1 : -1);
+    },
+    { passive: false }
+  );
+}
+
+function cyclePracticeAmount(delta: 1 | -1 = 1) {
+  const presets: { count: number; minutes: GameSettings["timeLimitMinutes"] }[] = IS_DEV_BUILD
+    ? [
+        { count: 1, minutes: 0 },
+        { count: 10, minutes: 0 },
+        { count: 15, minutes: 0 },
+        { count: 20, minutes: 0 },
+        { count: settings.questionCount, minutes: 0.5 },
+        { count: settings.questionCount, minutes: 5 },
+        { count: settings.questionCount, minutes: 8 },
+        { count: settings.questionCount, minutes: 10 },
+      ]
+    : [
+        { count: 10, minutes: 0 },
+        { count: 15, minutes: 0 },
+        { count: 20, minutes: 0 },
+        { count: settings.questionCount, minutes: 5 },
+        { count: settings.questionCount, minutes: 8 },
+        { count: settings.questionCount, minutes: 10 },
+      ];
+  if (settings.endlessOptionEnabled) {
+    presets.push({ count: 0, minutes: 0 });
+  }
+  const currentIdx = presets.findIndex(
+    (p) =>
+      p.minutes === settings.timeLimitMinutes &&
+      (p.minutes > 0 || p.count === settings.questionCount)
+  );
+  const safeIdx = currentIdx >= 0 ? currentIdx : 0;
+  const next = presets[(safeIdx + delta + presets.length) % presets.length];
+  settings.timeLimitMinutes = next.minutes;
+  if (next.minutes === 0) settings.questionCount = next.count;
+  saveSettings();
+}
+
+function buildMainModesGroupHtml(includeTrainerChip: boolean): string {
+  return `
+        <div class="title-settings-group">
+          <div class="title-block-label">タッチタイピングへの道</div>
+          <div class="title-mode-row title-main-modes-row">
+            <div class="word-tile">
+              <button
+                class="course-item title-quick-btn word-main-btn"
+                data-quick="word"
+                data-tooltip="選んだ単語セットを練習"
+              >
+                <div class="course-title">単語</div>
+              </button>
+              <div
+                class="word-stepper"
+                id="title-wordset-stepper"
+                data-tooltip="右クリックとスクロールで切り替えできます"
+              >
+                <button class="stepper-arrow" id="wordset-prev" type="button" aria-label="前の単語セット">◀</button>
+                <span class="stepper-label" id="wordset-label">${escapeHtml(wordSetLabel(settings.wordSet))}</span>
+                <button class="stepper-arrow" id="wordset-next" type="button" aria-label="次の単語セット">▶</button>
+              </div>
+            </div>
+            <button
+              class="course-item title-quick-btn"
+              data-quick="easy"
+              data-tooltip="短いあいさつ文"
+            >
+              <div class="course-title">初級</div>
+            </button>
+            <button
+              class="course-item title-quick-btn"
+              data-quick="normal"
+              data-tooltip="ふだんの日常会話"
+            >
+              <div class="course-title">中級</div>
+            </button>
+            <button
+              class="course-item title-quick-btn"
+              data-quick="hard"
+              data-tooltip="丁寧な文章・敬語"
+            >
+              <div class="course-title">上級</div>
+            </button>
+          </div>
+          <div class="title-bottom-row">
+            <button
+              class="toggle-chip"
+              id="title-convert-chip"
+              data-tooltip="変換方法を選びます。通常モードは変換なし、Space 変換は Space で変換、Space + Enter は変換後に Enter で確定します。"
+            >
+              <span class="chip-label">変換</span>
+              <strong>${escapeHtml(modeLabel(settings.convertMode))}</strong>
+            </button>
+            <button
+              class="toggle-chip"
+              id="title-skip-chip"
+              data-tooltip="変換せずに続けて入力できる文節数の上限を選びます。毎回のときは文節ごとに Space が必要になります。"
+            >
+              <span class="chip-label">文節飛ばし</span>
+              <strong>${escapeHtml(maxConvertSkipLabel(settings.maxConvertSkip))}</strong>
+            </button>
+            <button
+              class="toggle-chip"
+              id="title-bs-chip"
+              data-tooltip="ミスしたときの Backspace の扱いを選びます。なしはそのまま打ち直し、1回はまとめて消去、回数分は1文字ずつ消去します。"
+            >
+              <span class="chip-label">ミス時BS</span>
+              <strong>${escapeHtml(backspaceModeLabel(settings.backspaceMode))}</strong>
+            </button>
+            <button
+              class="toggle-chip"
+              id="title-amount-chip"
+              data-tooltip="1回の練習で出題する問題数、または制限時間を選びます。"
+            >
+              <span class="chip-label">練習量</span>
+              <strong>${escapeHtml(amountChipLabel())}</strong>
+            </button>
+            ${
+              includeTrainerChip
+                ? `<button
+              class="toggle-chip trainer-chip-btn"
+              id="title-trainer-btn"
+              data-tooltip="苦手キー分析・成長の記録・AI特訓単語集プロンプト作成を開きます。"
+            >
+              <span class="chip-label">分析</span>
+              <strong>トレーナー</strong>
+            </button>`
+                : ""
+            }
+          </div>
+        </div>`;
+}
+
+function bindMainModesGroupEvents() {
+  bindCycleControl(app.querySelector("#title-convert-chip"), (delta) => {
+    settings.convertMode = cycleValue(["none", "space", "space-enter"] as const, settings.convertMode, delta);
+    saveSettings();
+    render();
+  });
+  bindCycleControl(app.querySelector("#title-skip-chip"), (delta) => {
+    settings.maxConvertSkip = cycleValue([99, 0, 1, 2, 3] as const, settings.maxConvertSkip, delta);
+    saveSettings();
+    render();
+  });
+  bindCycleControl(app.querySelector("#title-bs-chip"), (delta) => {
+    settings.backspaceMode = cycleValue(["none", "once", "all"] as const, settings.backspaceMode, delta);
+    saveSettings();
+    render();
+  });
+  bindCycleControl(app.querySelector("#title-amount-chip"), (delta) => {
+    cyclePracticeAmount(delta);
+    render();
+  });
+  app.querySelector("#title-trainer-btn")?.addEventListener("click", () => {
+    openTrainerScreen("title");
+  });
+  const stepWordSet = (delta: 1 | -1) => {
+    settings.wordSet = cycleValue(getAvailableWordSets(), settings.wordSet, delta);
+    saveSettings();
+    render();
+  };
+  app.querySelector("#wordset-prev")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    stepWordSet(-1);
+  });
+  app.querySelector("#wordset-next")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    stepWordSet(1);
+  });
+  app.querySelector("#wordset-label")?.addEventListener("click", () => {
+    stepWordSet(1);
+  });
+  const stepperEl = app.querySelector("#title-wordset-stepper");
+  stepperEl?.addEventListener("contextmenu", (ev) => {
+    ev.preventDefault();
+    stepWordSet(-1);
+  });
+  stepperEl?.addEventListener(
+    "wheel",
+    (ev) => {
+      const we = ev as WheelEvent;
+      if (we.deltaY === 0) return;
+      ev.preventDefault();
+      stepWordSet(we.deltaY > 0 ? 1 : -1);
+    },
+    { passive: false }
+  );
+  app.querySelectorAll<HTMLButtonElement>("[data-quick]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      startGame(btn.dataset.quick as Difficulty);
+    });
+  });
+}
+
+const COURSE_TITLE_BREAKS: Record<string, string> = {
+  "ホームポジションと長音・ん": "ホームポジションと\n長音・ん",
+  "日本語変換とカタカナ": "日本語変換と\nカタカナ",
+  "記号とファンクションキー": "記号と\nファンクションキー",
+};
+
+function formatCourseTitleHtml(title: string): string {
+  const formatted = COURSE_TITLE_BREAKS[title] ?? title;
+  return escapeHtml(formatted).replace(/\n/g, "<br>");
+}
+
+function renderTitle() {
+  const showCourse = settings.showCourseMenu;
+
+  const cornerActionsHtml = `
+      <div class="title-corner-actions">
+        <button
+          class="toggle-chip gear-icon-btn"
+          id="title-settings-btn"
+          title="設定"
+          aria-label="設定"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 .99-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51.99H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+        <button
+          class="toggle-chip exit-chip-btn"
+          id="title-exit-btn"
+          title="アプリを終了"
+          aria-label="終了"
+        >
+          終了
+        </button>
+      </div>`;
+
+  const homeRowHtml = `
+      <div class="title-mode-row">
+        <button class="course-item title-quick-btn home-quick-btn" data-quick="home-mid">
+          <div class="course-title">中段のみ</div>
+        </button>
+        <button class="course-item title-quick-btn home-quick-btn" data-quick="home-upper">
+          <div class="course-title">中段＋上段</div>
+        </button>
+        <button class="course-item title-quick-btn home-quick-btn" data-quick="home-lower">
+          <div class="course-title">中段＋下段</div>
+        </button>
+        <button class="course-item title-quick-btn home-quick-btn" data-quick="home-all">
+          <div class="course-title">全キー</div>
+        </button>
+      </div>`;
+
+  const mainModesGroupHtml = buildMainModesGroupHtml(settings.personalTrainerEnabled);
+
+  if (showCourse) {
+    app.innerHTML = `
+      <div class="card title-card">
+        ${cornerActionsHtml}
+
+        <div class="title-block title-block-course">
+          <div class="title-block-label">基礎練習</div>
+          <div class="course-grid-4 title-course-grid">
+            ${rabLessons
+              .map((l) => {
+                const numLabel = String(l.number).padStart(2, "0");
+                return `
+                <button
+                  class="course-item title-course-item"
+                  data-title-rab="${l.number}"
+                  data-tooltip="${escapeHtml(l.description)}"
+                >
+                  <span class="course-num-badge">${numLabel}</span>
+                  <span class="course-title">${formatCourseTitleHtml(l.title)}</span>
+                </button>`;
+              })
+              .join("")}
+          </div>
+        </div>
+
+        <div class="title-block title-block-home">
+          <div class="title-block-label">ホームポジション練習</div>
+          ${homeRowHtml}
+        </div>
+
+        ${mainModesGroupHtml}
+
+        <div class="title-credit">© KOME Lab.</div>
+      </div>
+    `;
+  } else {
+    app.innerHTML = `
+      <div class="card title-card title-card-simple">
+        ${cornerActionsHtml}
+
+        <div class="title-simple-hero">
+          <h1 class="title-simple-heading">日本語入力マスター</h1>
+        </div>
+
+        <div class="title-block title-block-home">
+          <div class="title-block-label">ホームポジション練習</div>
+          ${homeRowHtml}
+        </div>
+
+        ${mainModesGroupHtml}
+
+        <div class="title-credit">© KOME Lab.</div>
+      </div>
+    `;
+  }
+
+  bindMainModesGroupEvents();
+  app.querySelector("#title-settings-btn")?.addEventListener("click", () => {
+    screen = "settings";
+    render();
+  });
+  app.querySelector("#title-exit-btn")?.addEventListener("click", () => {
+    void exitApp();
+  });
+  app.querySelectorAll<HTMLButtonElement>("[data-title-rab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      startRabLesson(Number(btn.dataset.titleRab));
+    });
+  });
+}
+
+function renderCourse() {
+  const cleared = new Set(loadRabCleared());
+  const nextNumber =
+    rabLessons.find((l) => !cleared.has(l.number))?.number ?? rabLessons[0].number;
+
+  app.innerHTML = `
+    <div class="card">
+      <div class="header">
+        <div class="title-wrap">
+          <h1>キーボード講座（第01〜08講）</h1>
+          <p>クリア済み: ${cleared.size} / ${rabLessons.length} 講（RAB_キーボード講座 準拠）</p>
+        </div>
+      </div>
+
+      <div class="course-grid">
+        ${rabLessons
+          .map((l) => {
+            const isDone = cleared.has(l.number);
+            const numLabel = `第${String(l.number).padStart(2, "0")}講`;
+            return `
+            <button class="course-item ${isDone ? "done" : ""}" data-rab="${l.number}">
+              <div class="course-item-top">
+                <span class="course-num">${numLabel}</span>
+                ${isDone ? `<span class="course-done-badge">クリア</span>` : ""}
+              </div>
+              <div class="course-title">${escapeHtml(l.title)}</div>
+              <div class="course-desc">${escapeHtml(l.description)}</div>
+            </button>`;
+          })
+          .join("")}
+      </div>
+
+      <div class="result-actions" style="margin-top: 16px;">
+        <button class="secondary-btn" id="course-back-btn">タイトルへ戻る</button>
+        <button class="primary-btn" id="course-next-btn">
+          第${String(nextNumber).padStart(2, "0")}講からスタート
+        </button>
+      </div>
+    </div>
+  `;
+
+  app.querySelectorAll<HTMLButtonElement>("[data-rab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      startRabLesson(Number(btn.dataset.rab));
+    });
+  });
+
+  app.querySelector("#course-back-btn")?.addEventListener("click", () => {
+    screen = "title";
+    render();
+  });
+
+  app.querySelector("#course-next-btn")?.addEventListener("click", () => {
+    startRabLesson(nextNumber);
+  });
+}
+
+const THEME_META: Record<ThemeId, { label: string; swatches: [string, string, string, string, string] }> = {
+  natural: {
+    label: "ナチュラル",
+    swatches: ["#ffffff", "#f1f5f9", "#0284c7", "#059669", "#0f172a"],
+  },
+  dark: {
+    label: "ダーク",
+    swatches: ["#0f172a", "#162033", "#38bdf8", "#34d399", "#f1f5f9"],
+  },
+  pastel: {
+    label: "パステル",
+    swatches: ["#fff5eb", "#ffd8be", "#f472b6", "#fbbf24", "#6ee7b7"],
+  },
+  sakura: {
+    label: "サクラ",
+    swatches: ["#fff1f5", "#fbcfe8", "#f472b6", "#db2777", "#86efac"],
+  },
+  summer: {
+    label: "サマー",
+    swatches: ["#ffffff", "#e0f2fe", "#38bdf8", "#0284c7", "#1d4ed8"],
+  },
+  autumn: {
+    label: "オータム",
+    swatches: ["#fef3c7", "#fbbf24", "#f97316", "#dc2626", "#7c2d12"],
+  },
+  snow: {
+    label: "スノー",
+    swatches: ["#ffffff", "#edf3fa", "#cbd8e6", "#4f8fd0", "#0d9488"],
+  },
+};
+
+function updateViewportScale() {
+  const baseW = 960;
+  const baseH = 640;
+  const scale = Math.max(1, Math.min(window.innerWidth / baseW, window.innerHeight / baseH));
+  document.documentElement.style.setProperty("--ui-scale", scale.toFixed(4));
+}
+
+function renderSettings() {
+  const prevScrollTop = app.querySelector<HTMLElement>(".settings-card")?.scrollTop ?? 0;
+  const selectedTheme = THEME_META[settings.theme];
+  const themeChanged = settings.theme !== ACTIVE_THEME;
+  const trainerHistoryCount = loadTrainerHistory().length;
+
+  app.innerHTML = `
+    <div class="card settings-card">
+      <div class="header">
+        <div class="title-wrap">
+          <h1>設定</h1>
+          <p>表示・メニュー・デモ再生・データの管理</p>
+        </div>
+        <span class="version-badge">v${escapeHtml(pkg.version)}</span>
+      </div>
+
+      <div class="settings-list">
+        <div class="settings-section-title">表示・サウンド</div>
+
+        <label class="settings-item" for="toggle-sound">
+          <div class="settings-item-info">
+            <div class="settings-item-title">効果音</div>
+            <div class="settings-item-desc">打鍵音・変換音・確定音・演出音を鳴らします</div>
+          </div>
+          <span class="switch">
+            <input type="checkbox" id="toggle-sound" ${settings.soundEnabled ? "checked" : ""} />
+            <span class="switch-slider"></span>
+          </span>
+        </label>
+
+        <label class="settings-item" for="toggle-fullscreen">
+          <div class="settings-item-info">
+            <div class="settings-item-title">フルスクリーン表示</div>
+            <div class="settings-item-desc">画面いっぱいに表示します（F11 キーでも切替可能）</div>
+          </div>
+          <span class="switch">
+            <input type="checkbox" id="toggle-fullscreen" ${fullscreenActive ? "checked" : ""} />
+            <span class="switch-slider"></span>
+          </span>
+        </label>
+
+        <div class="settings-item settings-item-theme">
+          <div class="settings-item-info">
+            <div class="settings-item-title">カラーテーマ</div>
+            <div class="settings-item-desc ${themeChanged ? "theme-restart-note" : ""}">
+              ${
+                themeChanged
+                  ? `次回アプリ再起動後に「${escapeHtml(selectedTheme.label)}」へ反映されます。`
+                  : "画面の配色を変更します（アプリ再起動後に反映）"
+              }
+            </div>
+          </div>
+          <div class="theme-control-wrap">
+            <div class="theme-color-bar" aria-label="${escapeHtml(selectedTheme.label)}のカラーイメージ">
+              ${selectedTheme.swatches
+                .map((c) => `<span class="theme-swatch" style="background: ${c}"></span>`)
+                .join("")}
+            </div>
+            <button class="toggle-chip theme-switch-btn" id="theme-cycle-btn">
+              <strong>${escapeHtml(selectedTheme.label)}</strong>
+            </button>
+          </div>
+        </div>
+
+        <div class="settings-item settings-item-theme">
+          <div class="settings-item-info">
+            <div class="settings-item-title">キャラクター表示</div>
+            <div class="settings-item-desc">左右に表示する応援キャラクターの表示方法を切り替えます</div>
+          </div>
+          <button class="toggle-chip theme-switch-btn" id="avatar-mode-cycle-btn">
+            <strong>${escapeHtml(avatarModeLabel(settings.avatarMode))}</strong>
+          </button>
+        </div>
+
+        <div class="settings-section-title">練習メニュー・トレーナー</div>
+
+        <label class="settings-item" for="toggle-course-menu">
+          <div class="settings-item-info">
+            <div class="settings-item-title">基礎練習メニュー表示</div>
+            <div class="settings-item-desc">OFF にするとタイトル画面から 01〜08 の基礎練習を隠します</div>
+          </div>
+          <span class="switch">
+            <input type="checkbox" id="toggle-course-menu" ${settings.showCourseMenu ? "checked" : ""} />
+            <span class="switch-slider"></span>
+          </span>
+        </label>
+
+        <label class="settings-item" for="toggle-endless-option">
+          <div class="settings-item-info">
+            <div class="settings-item-title">エンドレスモード表示</div>
+            <div class="settings-item-desc">ON にすると練習量でエンドレスを選べるようになります</div>
+          </div>
+          <span class="switch">
+            <input type="checkbox" id="toggle-endless-option" ${settings.endlessOptionEnabled ? "checked" : ""} />
+            <span class="switch-slider"></span>
+          </span>
+        </label>
+
+        <div class="settings-item settings-item-update">
+          <div class="settings-item-info">
+            <div class="settings-item-title">パーソナルトレーナーモード</div>
+            <div class="settings-item-desc">
+              苦手キー分析・成長の記録・AI特訓プロンプト作成を利用できます（保存履歴：${trainerHistoryCount}件）
+            </div>
+          </div>
+          <div class="demo-settings-header-actions">
+            <button
+              class="secondary-btn exit-btn trainer-delete-btn"
+              id="settings-clear-trainer-btn"
+              ${trainerHistoryCount === 0 ? "disabled" : ""}
+            >
+              履歴を削除
+            </button>
+            <label class="switch" for="toggle-personal-trainer" title="パーソナルトレーナーの ON/OFF">
+              <input type="checkbox" id="toggle-personal-trainer" ${settings.personalTrainerEnabled ? "checked" : ""} />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="settings-section-title">デモ再生</div>
+
+        <div class="settings-item settings-item-demo">
+          <div class="demo-settings-header">
+            <div class="settings-item-info">
+              <div class="settings-item-title">単語入力デモ再生</div>
+              <div class="settings-item-desc">タイトル画面を放置すると自動でデモを再生します（マウスやキー操作で終了）</div>
+            </div>
+            <div class="demo-settings-header-actions">
+              <button class="secondary-btn demo-play-btn" id="demo-play-now-btn">今すぐ再生</button>
+              <label class="switch" for="toggle-demo-enabled" title="デモ自動再生の ON/OFF">
+                <input type="checkbox" id="toggle-demo-enabled" ${settings.demoEnabled ? "checked" : ""} />
+                <span class="switch-slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="demo-chip-row">
+            <button class="toggle-chip" id="demo-idle-chip">
+              <span class="chip-label">放置時間</span>
+              <strong>${settings.demoIdleMinutes}分</strong>
+            </button>
+            <button class="toggle-chip" id="demo-speed-chip">
+              <span class="chip-label">入力速度</span>
+              <strong>${escapeHtml(demoSpeedLabel(settings.demoSpeed))}</strong>
+            </button>
+            <button
+              class="toggle-chip"
+              id="demo-typo-chip"
+              ${settings.demoSpeed === "trainer" && settings.personalTrainerEnabled ? "disabled data-tooltip=\"「自分の記録」選択中は、あなたの平均ミス率が自動適用されます\"" : ""}
+            >
+              <span class="chip-label">ミス率</span>
+              <strong>${
+                settings.demoSpeed === "trainer" && settings.personalTrainerEnabled
+                  ? `自分の記録（${getTrainerDemoProfile().missRatePct}%）`
+                  : `${settings.demoTypoRate}%`
+              }</strong>
+            </button>
+          </div>
+        </div>
+
+        <div class="settings-section-title">データ・アップデート</div>
+
+        <div class="settings-item settings-item-update">
+          <div class="settings-item-info">
+            <div class="settings-item-title">お題エディタ</div>
+            <div class="settings-item-desc">
+              wordsets フォルダへオリジナルの単語セットを追加・編集できます（読み込み中：${externalWordSets.length}セット）
+            </div>
+          </div>
+          <button class="secondary-btn update-check-btn" id="open-editor-btn">お題エディタを開く</button>
+        </div>
+
+        <div class="settings-item settings-item-demo">
+          <div class="demo-settings-header">
+            <div class="settings-item-info">
+              <div class="settings-item-title">オンラインアップデート</div>
+              <div class="settings-item-desc">
+                現在のバージョン：v${escapeHtml(pkg.version)}${updateStatus ? ` ／ ${escapeHtml(updateStatus)}` : ""}
+              </div>
+            </div>
+            <button class="secondary-btn update-check-btn" id="check-update-btn" ${checkingUpdate ? "disabled" : ""}>
+              ${checkingUpdate ? "確認中..." : "更新を確認"}
+            </button>
+          </div>
+          <label class="settings-sub-row" for="toggle-auto-update">
+            <span class="settings-sub-label">起動時に自動で更新を確認する</span>
+            <span class="switch">
+              <input type="checkbox" id="toggle-auto-update" ${settings.autoCheckUpdate ? "checked" : ""} />
+              <span class="switch-slider"></span>
+            </span>
+          </label>
+        </div>
+      </div>
+
+      <div class="result-actions" style="margin-top: 18px;">
+        <button class="primary-btn" id="settings-back-btn">タイトルへ戻る</button>
+      </div>
+    </div>
+  `;
+
+  const nextSettingsCard = app.querySelector<HTMLElement>(".settings-card");
+  if (nextSettingsCard && prevScrollTop > 0) {
+    nextSettingsCard.scrollTop = prevScrollTop;
+  }
+
+  app.querySelector<HTMLInputElement>("#toggle-sound")?.addEventListener("change", (ev) => {
+    settings.soundEnabled = (ev.target as HTMLInputElement).checked;
+    sound.enabled = settings.soundEnabled;
+    saveSettings();
+  });
+
+  app.querySelector<HTMLInputElement>("#toggle-fullscreen")?.addEventListener("change", (ev) => {
+    void toggleFullscreen((ev.target as HTMLInputElement).checked);
+  });
+
+  bindCycleControl(app.querySelector("#theme-cycle-btn"), (delta) => {
+    settings.theme = cycleValue(
+      ["natural", "dark", "pastel", "sakura", "summer", "autumn", "snow"] as const,
+      settings.theme,
+      delta
+    );
+    saveSettings();
+    render();
+  });
+
+  bindCycleControl(app.querySelector("#avatar-mode-cycle-btn"), (delta) => {
+    settings.avatarMode = cycleValue(
+      ["both", "no-title", "no-play", "off"] as const,
+      settings.avatarMode,
+      delta
+    );
+    saveSettings();
+    syncAvatarStage();
+    render();
+  });
+
+  app.querySelector<HTMLInputElement>("#toggle-course-menu")?.addEventListener("change", (ev) => {
+    settings.showCourseMenu = (ev.target as HTMLInputElement).checked;
+    saveSettings();
+  });
+
+  app.querySelector<HTMLInputElement>("#toggle-endless-option")?.addEventListener("change", (ev) => {
+    settings.endlessOptionEnabled = (ev.target as HTMLInputElement).checked;
+    if (!settings.endlessOptionEnabled && settings.questionCount === 0) {
+      settings.questionCount = DEFAULT_SETTINGS.questionCount;
+    }
+    saveSettings();
+  });
+
+  app.querySelector<HTMLInputElement>("#toggle-personal-trainer")?.addEventListener("change", (ev) => {
+    settings.personalTrainerEnabled = (ev.target as HTMLInputElement).checked;
+    if (!settings.personalTrainerEnabled && settings.demoSpeed === "trainer") {
+      settings.demoSpeed = 2;
+    }
+    saveSettings();
+    render();
+  });
+
+  app.querySelector<HTMLButtonElement>("#settings-clear-trainer-btn")?.addEventListener("click", () => {
+    if (!window.confirm("パーソナルトレーナーの練習履歴をすべて削除しますか？")) return;
+    clearTrainerHistory();
+    render();
+  });
+
+  app.querySelector<HTMLInputElement>("#toggle-auto-update")?.addEventListener("change", (ev) => {
+    settings.autoCheckUpdate = (ev.target as HTMLInputElement).checked;
+    saveSettings();
+  });
+
+  app.querySelector<HTMLInputElement>("#toggle-demo-enabled")?.addEventListener("change", (ev) => {
+    settings.demoEnabled = (ev.target as HTMLInputElement).checked;
+    saveSettings();
+  });
+
+  app.querySelector<HTMLButtonElement>("#demo-play-now-btn")?.addEventListener("click", () => {
+    startDemo(true);
+  });
+
+  bindCycleControl(app.querySelector("#demo-idle-chip"), (delta) => {
+    settings.demoIdleMinutes = cycleValue([1, 2, 3, 5, 10] as const, settings.demoIdleMinutes, delta);
+    saveSettings();
+    render();
+  });
+
+  bindCycleControl(app.querySelector("#demo-speed-chip"), (delta) => {
+    const order: readonly GameSettings["demoSpeed"][] = settings.personalTrainerEnabled
+      ? [1, 2, 3, 4, 5, "trainer"]
+      : [1, 2, 3, 4, 5];
+    settings.demoSpeed = cycleValue(order, settings.demoSpeed, delta);
+    saveSettings();
+    render();
+  });
+
+  if (!(settings.demoSpeed === "trainer" && settings.personalTrainerEnabled)) {
+    bindCycleControl(app.querySelector("#demo-typo-chip"), (delta) => {
+      settings.demoTypoRate = cycleValue([0, 1, 10] as const, settings.demoTypoRate, delta);
+      saveSettings();
+      render();
+    });
+  }
+
+  app.querySelector<HTMLButtonElement>("#open-editor-btn")?.addEventListener("click", () => {
+    openEditorScreen();
+  });
+
+  app.querySelector<HTMLButtonElement>("#check-update-btn")?.addEventListener("click", () => {
+    void checkForAppUpdate(true);
+  });
+
+  app.querySelector("#settings-back-btn")?.addEventListener("click", () => {
+    screen = "title";
+    render();
+  });
+}
+
+function openEditorScreen(selectName?: string) {
+  editorStatus = "";
+  const target =
+    selectName !== undefined
+      ? externalWordSets.find((s) => s.name === selectName)
+      : externalWordSets[0];
+  if (target) {
+    editorSelectedName = target.name;
+    editorSetName = target.name;
+    editorEntries = target.phrases.map((p) => ({
+      kana: p.chunks.map((c) => c.kana).join(""),
+      display: p.chunks.map((c) => c.display).join(""),
+    }));
+  } else {
+    editorSelectedName = "";
+    editorSetName = "";
+    editorEntries = [];
+  }
+  screen = "editor";
+  render();
+}
+
+function renderEditor() {
+  app.innerHTML = `
+    <div class="card editor-card">
+      <div class="header">
+        <div class="title-wrap">
+          <h1>お題エディタ</h1>
+          <p>保存先: ${escapeHtml(wordsetsDirPath || "実行ファイル配下の wordsets フォルダ")}</p>
+        </div>
+        <div class="editor-top-actions">
+          <button class="secondary-btn" id="editor-new-btn">＋ 新規セット</button>
+          <button class="secondary-btn" id="editor-back-btn">${launchedAsEditor ? "本編へ" : "戻る"}</button>
+        </div>
+      </div>
+
+      <div class="editor-layout">
+        <div class="editor-sidebar">
+          <div class="editor-sidebar-title">登録済みセット（${externalWordSets.length}）</div>
+          <div class="editor-set-list">
+            ${
+              externalWordSets.length > 0
+                ? externalWordSets
+                    .map(
+                      (s) => `
+                  <button class="editor-set-item ${editorSelectedName === s.name ? "active" : ""}" data-edit-set="${escapeHtml(s.name)}">
+                    <span>${escapeHtml(s.name)}</span>
+                    <small>${s.phrases.length}問</small>
+                  </button>`
+                    )
+                    .join("")
+                : `<div class="editor-empty-hint">まだ外部セットがありません。<br>右側から作成して保存してください。</div>`
+            }
+          </div>
+        </div>
+
+        <div class="editor-main">
+          <div class="editor-name-row">
+            <label for="editor-set-name">セット名</label>
+            <input
+              type="text"
+              id="editor-set-name"
+              class="editor-input"
+              placeholder="例：パソコン用語、地元グルメ"
+              value="${escapeHtml(editorSetName)}"
+            />
+          </div>
+
+          <div class="editor-add-row">
+            <input
+              type="text"
+              id="editor-kana-input"
+              class="editor-input"
+              placeholder="よみがな（例：くりっく）"
+            />
+            <input
+              type="text"
+              id="editor-disp-input"
+              class="editor-input"
+              placeholder="表示（例：クリック）"
+            />
+            <button class="secondary-btn editor-add-btn" id="editor-add-btn">追加</button>
+          </div>
+
+          <div class="editor-entries-list">
+            ${
+              editorEntries.length > 0
+                ? editorEntries
+                    .map(
+                      (e, idx) => `
+                  <div class="editor-entry-row">
+                    <span class="editor-entry-num">${idx + 1}.</span>
+                    <span class="editor-entry-kana">${escapeHtml(e.kana)}</span>
+                    <span class="editor-entry-arrow">→</span>
+                    <span class="editor-entry-disp">${escapeHtml(e.display)}</span>
+                    <button class="editor-del-row-btn" data-del-entry="${idx}" title="削除">×</button>
+                  </div>`
+                    )
+                    .join("")
+                : `<div class="editor-empty-hint">上の入力欄から追加するか、<br>.csv / .txt / .json ファイルをここへドラッグ＆ドロップしてください。</div>`
+            }
+          </div>
+
+          ${editorStatus ? `<div class="editor-status">${escapeHtml(editorStatus)}</div>` : ""}
+
+          <div class="editor-footer-actions">
+            <button class="primary-btn" id="editor-save-btn">wordsets に保存（${editorEntries.length}問）</button>
+            ${
+              editorSelectedName
+                ? `<button class="secondary-btn exit-btn" id="editor-delete-set-btn">削除</button>`
+                : ""
+            }
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const nameInput = app.querySelector<HTMLInputElement>("#editor-set-name");
+  const kanaInput = app.querySelector<HTMLInputElement>("#editor-kana-input");
+  const dispInput = app.querySelector<HTMLInputElement>("#editor-disp-input");
+
+  nameInput?.addEventListener("input", () => {
+    editorSetName = nameInput.value;
+  });
+
+  const addEntry = () => {
+    const kana = (kanaInput?.value ?? "").trim();
+    const display = (dispInput?.value ?? "").trim() || kana;
+    if (!kana) {
+      editorStatus = "よみがなを入力してください。";
+      render();
+      return;
+    }
+    editorEntries.push({ kana, display });
+    editorStatus = "";
+    render();
+    app.querySelector<HTMLInputElement>("#editor-kana-input")?.focus();
+  };
+
+  app.querySelector("#editor-add-btn")?.addEventListener("click", addEntry);
+  dispInput?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      addEntry();
+    }
+  });
+
+  app.querySelectorAll<HTMLButtonElement>("[data-del-entry]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.delEntry);
+      editorEntries.splice(idx, 1);
+      render();
+    });
+  });
+
+  app.querySelectorAll<HTMLButtonElement>("[data-edit-set]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      openEditorScreen(btn.dataset.editSet ?? "");
+    });
+  });
+
+  app.querySelector("#editor-new-btn")?.addEventListener("click", () => {
+    editorSelectedName = "";
+    editorSetName = "";
+    editorEntries = [];
+    editorStatus = "";
+    render();
+    app.querySelector<HTMLInputElement>("#editor-set-name")?.focus();
+  });
+
+  app.querySelector("#editor-save-btn")?.addEventListener("click", async () => {
+    const cleanName = editorSetName.trim();
+    if (!cleanName) {
+      editorStatus = "セット名を入力してください。";
+      render();
+      return;
+    }
+    if (editorEntries.length === 0) {
+      editorStatus = "単語を1つ以上追加してください。";
+      render();
+      return;
+    }
+    const csv = editorEntries.map((e) => `${e.kana},${e.display}`).join("\n") + "\n";
+    try {
+      await invoke<string>("save_external_wordset", { name: cleanName, content: csv });
+      await tryLoadExternalWordSets();
+      editorSelectedName = cleanName;
+      settings.wordSet = `ext:${cleanName}` as WordSet;
+      saveSettings();
+      editorStatus = `「${cleanName}」を保存しました！単語モードからすぐ遊べます。`;
+      render();
+    } catch (err) {
+      editorStatus = `保存エラー: ${String(err)}`;
+      render();
+    }
+  });
+
+  app.querySelector("#editor-delete-set-btn")?.addEventListener("click", async () => {
+    if (!editorSelectedName) return;
+    if (!window.confirm(`「${editorSelectedName}」を削除してもよろしいですか？`)) return;
+    try {
+      await invoke("delete_external_wordset", { name: editorSelectedName });
+      await tryLoadExternalWordSets();
+      openEditorScreen();
+    } catch (err) {
+      editorStatus = `削除エラー: ${String(err)}`;
+      render();
+    }
+  });
+
+  app.querySelector("#editor-back-btn")?.addEventListener("click", () => {
+    screen = "title";
+    render();
+  });
+}
+
+function buildActionHint(s: ImeSession): string {
+  if (wrongBuffer.length > 0) {
+    return `<span class="keycap bksp">Backspace</span><span class="hint-text-danger">${escapeHtml(feedbackMessage || "誤入力を消して修正してください")}</span>`;
+  }
+
+  if (s.hasConverted()) {
+    const defaultMsg = s.allTyped
+      ? "最後に Enter キーで確定しましょう！"
+      : "Enter で確定できます。そのまま続けて入力しても大丈夫です。";
+    return `<span class="keycap enter">Enter</span><span class="hint-text-success">${escapeHtml(feedbackMessage || defaultMsg)}</span>`;
+  }
+
+  if (s.allTyped) {
+    if (s.bufferNeedsConversion()) {
+      return `<span class="keycap space">Space</span><span class="hint-text-warning">${escapeHtml(feedbackMessage || "最後に Space でまとめて変換しましょう！")}</span>`;
+    }
+    if (s.bufferIsAllHiragana()) {
+      return `<span class="keycap enter">Enter</span><span class="hint-text-success">${escapeHtml(feedbackMessage || "ひらがなのままなので Enter で確定しましょう！")}</span>`;
+    }
+  }
+
+  if (s.mustConvertBeforeNext()) {
+    return `<span class="keycap space">Space</span><span class="hint-text-warning">${escapeHtml(feedbackMessage || "ここで Space を押して変換してください！")}</span>`;
+  }
+
+  if (s.canConvertNow()) {
+    const suffix = s.isBeforePunctuation()
+      ? "句読点の前で変換できます。そのまま続けて入力しても大丈夫です。"
+      : "今 Space で変換できます。そのまま続けて入力しても大丈夫です。";
+    return `<span class="keycap space">Space</span><span class="hint-text-warning">${escapeHtml(feedbackMessage || suffix)}</span>`;
+  }
+
+  if (s.canCommitNow()) {
+    const suffix = s.isBeforePunctuation()
+      ? "ひらがなのままなので句読点の前で Enter で確定できます。続けて入力しても大丈夫です。"
+      : "ひらがなのままなので Enter で確定できます。続けて入力しても大丈夫です。";
+    return `<span class="keycap enter">Enter</span><span class="hint-text-success">${escapeHtml(feedbackMessage || suffix)}</span>`;
+  }
+
+  if (feedbackMessage) {
+    return `<span class="hint-text-warning">${escapeHtml(feedbackMessage)}</span>`;
+  }
+
+  return `<span class="hint-text-muted">${
+    getActiveConvertMode() === "none"
+      ? "日本語入力をオフにして、そのままローマ字で入力してください。"
+      : "そのまま続けて打つか、好きな区切りや句読点の前で Space 変換できます。"
+  }</span>`;
+}
+
+function renderKeyboard(
+  activeKeys: string[],
+  special: { space?: boolean; enter?: boolean; backspace?: boolean } = {}
+): string {
+  const activeSet = new Set(activeKeys.map((k) => k.toLowerCase()));
+  const key = (ch: string, label?: string, extraClass = "") => {
+    const isHit = activeSet.has(ch.toLowerCase());
+    const isHomeAnchor = ch === "f" || ch === "j";
+    const cls = ["kb-key", extraClass, isHit ? "active" : "", isHomeAnchor ? "home-anchor" : ""]
+      .filter(Boolean)
+      .join(" ");
+    return `<span class="${cls}" data-key="${escapeHtml(ch.toLowerCase())}">${escapeHtml(label ?? ch.toUpperCase())}</span>`;
+  };
+
+  const spaceCls = ["kb-key", "kb-space", special.space ? "active-space" : ""].filter(Boolean).join(" ");
+  const enterCls = ["kb-key", "kb-enter", special.enter ? "active-enter" : ""].filter(Boolean).join(" ");
+  const bkspCls = ["kb-key", "kb-bksp", special.backspace ? "active-bksp" : ""].filter(Boolean).join(" ");
+
+  return `
+    <div class="keyboard">
+      <div class="kb-row">
+        ${["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-"].map((c) => key(c)).join("")}
+        <span class="${bkspCls}" data-key="backspace">BS</span>
+      </div>
+      <div class="kb-row">
+        ${["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"].map((c) => key(c)).join("")}
+      </div>
+      <div class="kb-row">
+        ${["a", "s", "d", "f", "g", "h", "j", "k", "l"].map((c) => key(c)).join("")}
+        <span class="${enterCls}" data-key="enter">Enter</span>
+      </div>
+      <div class="kb-row">
+        ${["z", "x", "c", "v", "b", "n", "m", ",", ".", "/"].map((c) => key(c)).join("")}
+      </div>
+      <div class="kb-row">
+        <span class="${spaceCls}" data-key="space">Space</span>
+      </div>
+    </div>
+  `;
+}
+
+function renderHomePlay() {
+  const total = homeLetters.length;
+  const progress = isTimedMode()
+    ? Math.min(100, Math.round((elapsedMs / (settings.timeLimitMinutes * 60 * 1000)) * 100))
+    : total > 0
+      ? Math.round((homeIdx / total) * 100)
+      : 0;
+  const { accuracy } = computeMetrics();
+  const current = homeLetters[homeIdx] ?? "";
+  const prevLetters = homeLetters.slice(Math.max(0, homeIdx - 3), homeIdx);
+  const nextLetters = homeLetters.slice(homeIdx + 1, homeIdx + 6);
+
+  app.innerHTML = `
+    <div class="card play-card">
+      ${buildCountdownOverlayHtml()}
+      <div class="play-topbar">
+        <div>
+          <span class="badge">${escapeHtml(difficultyLabel(settings.difficulty))}</span>
+        </div>
+        <div class="stats-pills">
+          <span class="pill">${isTimedMode() ? `打った文字 <strong>${homeIdx}</strong>` : `進捗 <strong>${homeIdx + 1} / ${total}</strong>`}</span>
+          <span class="pill">正確率 <strong>${accuracy}%</strong></span>
+          <span class="pill">${isTimedMode() ? "残り" : "時間"} <strong id="live-timer">${getDisplayTimerText()}</strong></span>
+        </div>
+      </div>
+
+      <div class="progress-track">
+        <div class="progress-fill" style="width: ${progress}%"></div>
+      </div>
+
+      <div class="stage ${stageFlash === "miss" ? "flash-miss" : ""}">
+        <div class="home-letter-row">
+          <span class="home-letter-prev">${prevLetters.map((c) => escapeHtml(c.toUpperCase())).join(" ")}</span>
+          <span class="home-letter-current">${escapeHtml(current.toUpperCase())}</span>
+          <span class="home-letter-next">${nextLetters.map((c) => escapeHtml(c.toUpperCase())).join(" ")}</span>
+        </div>
+        <div class="action-hint">
+          <span class="hint-text-muted">表示されたアルファベットキーをそのまま押してください</span>
+        </div>
+      </div>
+
+      ${renderKeyboard(current ? [current] : [])}
+
+      <div class="play-footer">
+        <span>ミス: ${stats.missKeys} 回</span>
+        <button class="secondary-btn" id="quit-btn">Esc でタイトルへ</button>
+      </div>
+    </div>
+  `;
+
+  app.querySelector("#quit-btn")?.addEventListener("click", () => {
+    stopCountdown();
+    if (timerId !== null) {
+      window.clearInterval(timerId);
+      timerId = null;
+    }
+    screen = "title";
+    render();
+  });
+}
+
+function buildPlayOptionBadgesHtml(): string {
+  if (demoActive || (!activeRabLesson && isHomeMode(settings.difficulty))) return "";
+  const items: string[] = [];
+  const activeConvert = getActiveConvertMode();
+  if (activeConvert !== "none") {
+    items.push(modeLabel(activeConvert));
+    const activeSkip = getActiveMaxConvertSkip();
+    if (activeSkip < 99) {
+      items.push(`文節飛ばし:${maxConvertSkipLabel(activeSkip as GameSettings["maxConvertSkip"])}`);
+    }
+  }
+  if (isBackspaceRequired()) {
+    items.push(`ミス時BS:${backspaceModeLabel(getActiveBackspaceMode())}`);
+  }
+  return items
+    .map((label) => `<span class="badge badge-opt">${escapeHtml(label)}</span>`)
+    .join("");
+}
+
+function renderPlay() {
+  if (!activeRabLesson && isHomeMode(settings.difficulty)) {
+    renderHomePlay();
+    return;
+  }
+  if (!session) return;
+  const phrase = queue[phraseIdx];
+  const progress = isTimedMode()
+    ? Math.min(100, Math.round((elapsedMs / (settings.timeLimitMinutes * 60 * 1000)) * 100))
+    : isEndlessMode()
+      ? 100
+      : Math.round(((phraseIdx + session.getProgress()) / queue.length) * 100);
+  const { accuracy } = computeMetrics();
+
+  const segmentsHtml = session.segments
+    .map((seg) => {
+      const punctClass = seg.isPunct ? " punct" : "";
+      switch (seg.state) {
+        case "committed":
+          return `<span class="chunk done${punctClass}">${escapeHtml(seg.display)}</span>`;
+        case "converted":
+          return `<span class="chunk active-await-enter${punctClass}">${escapeHtml(seg.display)}</span>`;
+        case "unconverted":
+          return `<span class="chunk unconverted${punctClass}">${escapeHtml(seg.kana)}</span>`;
+        case "typing": {
+          const typedKana = session!.getTypedKana();
+          const restKana = session!.getRemainingKana();
+          return `<span class="chunk active-typing${punctClass}"><span class="kana-typed">${escapeHtml(typedKana)}</span><span class="kana-rest">${escapeHtml(restKana)}</span></span>`;
+        }
+        default:
+          return `<span class="chunk pending${punctClass}">${escapeHtml(seg.display)}</span>`;
+      }
+    })
+    .join("");
+
+  const typed = session.getTypedRomaji();
+  const rest = session.getRemainingRomaji();
+  const hintHtml = buildActionHint(session);
+  const fullSentence = phrase.chunks.map((c) => c.display).join("");
+
+  app.innerHTML = `
+    <div class="card play-card">
+      ${buildCountdownOverlayHtml()}
+      <div class="play-topbar">
+        <div class="play-badges">
+          <span class="badge ${demoActive ? "demo-badge" : ""}"${
+            demoActive
+              ? ` style="animation-delay: -${Math.round((performance.now() - demoStartedAt) % 2400)}ms"`
+              : ""
+          }>${
+            demoActive
+              ? "DEMO"
+              : activeRabLesson
+                ? `基礎練習 ${String(activeRabLesson.number).padStart(2, "0")}・${escapeHtml(activeRabLesson.title)}`
+                : escapeHtml(difficultyLabel(settings.difficulty))
+          }</span>
+          ${buildPlayOptionBadgesHtml()}
+        </div>
+        <div class="stats-pills">
+          <span class="pill">${
+            demoActive
+              ? `完了 <strong>${stats.phrasesCompleted} 語</strong>`
+              : isTimedMode() || isEndlessMode()
+                ? `完了 <strong>${stats.phrasesCompleted} ${isAiueoMode(settings.difficulty) ? "行" : "問"}</strong>`
+                : `進捗 <strong>${phraseIdx + 1} / ${queue.length}</strong>`
+          }</span>
+          <span class="pill">正確率 <strong>${accuracy}%</strong></span>
+          <span class="pill">${isTimedMode() ? "残り" : "時間"} <strong id="live-timer">${getDisplayTimerText()}</strong></span>
+        </div>
+      </div>
+
+      <div class="progress-track">
+        <div class="progress-fill" style="width: ${progress}%"></div>
+      </div>
+
+      <div class="stage ${stageFlash === "miss" ? "flash-miss" : stageFlash === "convert" ? "flash-convert" : ""}">
+        <div class="original-sentence">${escapeHtml(fullSentence)}</div>
+        <div class="chunks-display">${segmentsHtml}</div>
+        <div class="romaji-line">
+          <span class="romaji-typed">${escapeHtml(typed)}</span>${
+            wrongBuffer.length > 0
+              ? `<span class="romaji-wrong">${escapeHtml(wrongBuffer)}</span>`
+              : ""
+          }<span class="romaji-rest">${escapeHtml(rest)}</span>
+        </div>
+        <div class="action-hint">${hintHtml}</div>
+      </div>
+
+      ${renderKeyboard(
+        wrongBuffer.length > 0 || session.mustConvertBeforeNext()
+          ? []
+          : session.getNextExpectedChar()
+            ? [session.getNextExpectedChar()]
+            : [],
+        {
+          space: wrongBuffer.length === 0 && session.canConvertNow(),
+          enter: wrongBuffer.length === 0 && session.canCommitNow(),
+          backspace: wrongBuffer.length > 0,
+        }
+      )}
+
+      <div class="play-footer">
+        <span>${
+          demoActive
+            ? "デモ再生中：マウス操作 または いずれかのキーでタイトルへ戻ります"
+            : `変換回数: ${stats.convertCount} 回 / 変換・確定ミス: ${stats.convertMisses + stats.enterMisses} 回 / 通常ミス: ${stats.missKeys} 回`
+        }</span>
+        <button class="secondary-btn" id="quit-btn">${
+          demoActive
+            ? "タイトルへ戻る"
+            : isEndlessMode()
+              ? "Esc で結果を見る"
+              : "Esc でタイトルへ"
+        }</button>
+      </div>
+    </div>
+  `;
+
+  app.querySelector("#quit-btn")?.addEventListener("click", () => {
+    stopCountdown();
+    if (demoActive) {
+      stopDemoAndReturnToTitle();
+      return;
+    }
+    if (isEndlessMode()) {
+      finishGame();
+      return;
+    }
+    if (timerId !== null) {
+      window.clearInterval(timerId);
+      timerId = null;
+    }
+    screen = "title";
+    render();
+  });
+}
+
+function renderResult() {
+  const { kpm, accuracy, score, accuracyScore, speedScore, isPerfect } =
+    computeMetrics();
+  const topMissed = Object.entries(stats.missedCharCounts)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 8);
+
+  const gradeInfo = isPerfect
+    ? {
+        rank: "PERFECT!",
+        cls: "rank-perfect",
+        msg: "すばらしい！正確さも速さも完璧です！ぜひ次のステップへ挑戦しましょう！",
+      }
+    : score >= 90
+      ? {
+          rank: "EXCELLENT!",
+          cls: "rank-excellent",
+          msg: "とても上手に打てました！この調子で記録を積み重ねて次のレベルを目指しましょう！",
+        }
+      : score >= 80
+        ? {
+            rank: "GREAT!",
+            cls: "rank-great",
+            msg: "安定して入力できています！3回連続でクリアできたら次のレベルに挑戦してみましょう！",
+          }
+        : score >= 65
+          ? {
+              rank: "GOOD!",
+              cls: "rank-good",
+              msg: "順調に成長しています！まずはミスを減らして正確に打つとスコアが大きく伸びます。",
+            }
+          : {
+              rank: "NICE TRY!",
+              cls: "rank-try",
+              msg: "焦らず1文字ずつ丁寧に打つのが上達の近道です。もう一度チャレンジしてみましょう！",
+            };
+
+  const isClearGoal = score >= 85;
+  const celebrate = score >= 95;
+  const confettiColors = ["#f472b6", "#38bdf8", "#34d399", "#fbbf24", "#a78bfa", "#fb923c"];
+  const confettiHtml = celebrate
+    ? `<div class="confetti-layer" aria-hidden="true">${Array.from({ length: 28 })
+        .map((_, i) => {
+          const left = ((i * 37) % 96) + 2;
+          const delay = ((i * 130) % 1100) / 1000;
+          const duration = 2.0 + ((i * 7) % 12) * 0.12;
+          const color = confettiColors[i % confettiColors.length];
+          const rot = (i * 47) % 360;
+          return `<span class="confetti-piece" style="left:${left}%;background:${color};animation-delay:${delay}s;animation-duration:${duration}s;--rot:${rot}deg"></span>`;
+        })
+        .join("")}</div>`
+    : "";
+
+  const isFireworkWordSet =
+    settings.difficulty === "word" &&
+    settings.wordSet !== "aiueo" &&
+    settings.wordSet !== "sokuon" &&
+    settings.wordSet !== "katakana-choon";
+  const showFireworks =
+    isPerfect &&
+    !activeRabLesson &&
+    (isFireworkWordSet ||
+      settings.difficulty === "easy" ||
+      settings.difficulty === "normal" ||
+      settings.difficulty === "hard");
+
+  const fireworksHtml = showFireworks
+    ? `<div class="fireworks-layer" aria-hidden="true">${[
+        { x: 14, y: 20, color: "#f43f5e", delay: 0 },
+        { x: 86, y: 18, color: "#38bdf8", delay: 0.55 },
+        { x: 24, y: 74, color: "#facc15", delay: 1.1 },
+        { x: 78, y: 72, color: "#a855f7", delay: 1.65 },
+        { x: 50, y: 14, color: "#34d399", delay: 2.15 },
+        { x: 90, y: 46, color: "#fb923c", delay: 2.6 },
+      ]
+        .map(
+          (fw) =>
+            `<div class="firework" style="left:${fw.x}%;top:${fw.y}%;--fw-color:${fw.color};--fw-delay:${fw.delay}s">${Array.from(
+              { length: 12 }
+            )
+              .map(
+                (_, idx) =>
+                  `<span class="fw-spark" style="--angle:${idx * 30}deg"></span>`
+              )
+              .join("")}</div>`
+        )
+        .join("")}</div>`
+    : "";
+
+  const now = new Date();
+  const todayStr = `${now.getMonth() + 1}月${now.getDate()}日`;
+  const modeSummary = activeRabLesson
+    ? `基礎練習 ${String(activeRabLesson.number).padStart(2, "0")}・${activeRabLesson.title}`
+    : difficultyLabel(settings.difficulty);
+
+  const accPct = Math.min(100, Math.round((accuracyScore / 60) * 100));
+  const spdPct = Math.min(100, Math.round((speedScore / 40) * 100));
+
+  app.innerHTML = `
+    <div class="card result-card ${celebrate ? "result-celebrate" : ""}">
+      ${confettiHtml}
+      ${fireworksHtml}
+
+      <div class="header result-header">
+        <div class="title-wrap">
+          <h1>結果発表</h1>
+          <p>${escapeHtml(todayStr)} ／ ${escapeHtml(modeSummary)}</p>
+        </div>
+      </div>
+
+      <div class="result-score-hero ${gradeInfo.cls}">
+        <div class="score-dial-box">
+          ${isPerfect ? `<div class="perfect-mega-banner">PERFECT</div>` : ""}
+          <div class="score-big-row">
+            <span class="score-big-num ${isClearGoal ? "rainbow-score" : ""}">${score}</span>
+            <span class="score-big-unit">点</span>
+          </div>
+        </div>
+
+        <div class="score-breakdown">
+          <div class="breakdown-item">
+            <div class="breakdown-head">
+              <span class="breakdown-label">正確性</span>
+              <span class="breakdown-val good"><strong>${accuracy}%</strong></span>
+            </div>
+            <div class="breakdown-track">
+              <div class="breakdown-fill fill-acc" style="width: ${accPct}%"></div>
+            </div>
+          </div>
+
+          <div class="breakdown-item">
+            <div class="breakdown-head">
+              <span class="breakdown-label">速さ</span>
+              <span class="breakdown-val accent"><strong>${spdPct}%</strong></span>
+            </div>
+            <div class="breakdown-track">
+              <div class="breakdown-fill fill-spd" style="width: ${spdPct}%"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="result-sub-grid">
+        <div class="sub-panel result-mini-panel">
+          <h3>入力詳細</h3>
+          <div class="result-detail-pills">
+            <span class="pill">速さ <strong>${kpm} KPM</strong></span>
+            <span class="pill">通常ミス <strong>${stats.missKeys} 回</strong></span>
+            <span class="pill">変換・確定ミス <strong>${stats.convertMisses + stats.enterMisses} 回</strong></span>
+          </div>
+        </div>
+
+        <div class="sub-panel result-mini-panel">
+          <h3>苦手キー</h3>
+          ${
+            topMissed.length > 0
+              ? `<div class="missed-keys">
+                  ${topMissed
+                    .map(
+                      ([ch, count]) =>
+                        `<span class="missed-badge">${escapeHtml(ch.toUpperCase())} : ${count}</span>`
+                    )
+                    .join("")}
+                </div>`
+              : `<span class="nomiss-text">タイプミスはありませんでした！すばらしい！</span>`
+          }
+        </div>
+      </div>
+
+      ${
+        isClearGoal
+          ? `<div class="result-stepup-note achieved">
+        <span class="stepup-rainbow-text">✨ 85点以上クリア！ 3回連続で85点以上達成なら次のレベルに挑戦しましょう</span>
+      </div>`
+          : `<div class="result-stepup-note">${escapeHtml(gradeInfo.msg)}</div>`
+      }
+
+      <div class="result-actions">
+        <button class="primary-btn" id="retry-btn">もう一度チャレンジ</button>
+        ${
+          settings.personalTrainerEnabled
+            ? `<button class="secondary-btn trainer-action-btn" id="result-trainer-btn">トレーナー分析</button>`
+            : ""
+        }
+        <button class="secondary-btn" id="back-btn">タイトルへ戻る</button>
+        <button class="secondary-btn exit-btn" id="result-exit-btn">終了</button>
+      </div>
+    </div>
+  `;
+
+  app.querySelector("#retry-btn")?.addEventListener("click", () => {
+    if (activeRabLesson) startRabLesson(activeRabLesson.number);
+    else startGame();
+  });
+  app.querySelector("#result-trainer-btn")?.addEventListener("click", () => {
+    openTrainerScreen("result");
+  });
+  app.querySelector("#back-btn")?.addEventListener("click", () => {
+    screen = "title";
+    render();
+  });
+  app.querySelector("#result-exit-btn")?.addEventListener("click", () => {
+    void exitApp();
+  });
+}
+
+function openTrainerScreen(from: "title" | "result") {
+  trainerReturnScreen = from;
+  trainerCopyFeedback = "";
+  screen = "trainer";
+  render();
+}
+
+function renderTrainerHeatmap(missedTotals: Record<string, number>): string {
+  const maxCount = Math.max(1, ...Object.values(missedTotals));
+  const rows = [
+    ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-"],
+    ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
+    ["a", "s", "d", "f", "g", "h", "j", "k", "l"],
+    ["z", "x", "c", "v", "b", "n", "m", ",", ".", "/"],
+  ];
+
+  const renderKey = (ch: string) => {
+    const count = missedTotals[ch] ?? 0;
+    const ratio = count > 0 ? count / maxCount : 0;
+    const heatClass =
+      count === 0
+        ? ""
+        : ratio >= 0.65
+          ? "heat-high"
+          : ratio >= 0.3
+            ? "heat-mid"
+            : "heat-low";
+    const label = ch === "-" ? "ー" : ch.toUpperCase();
+    return `<span class="kb-key hm-key ${heatClass}" title="${escapeHtml(label)}: ミス ${count} 回">
+      <span>${escapeHtml(label)}</span>
+      ${count > 0 ? `<small class="hm-count">${count}</small>` : ""}
+    </span>`;
+  };
+
+  return `
+    <div class="keyboard hm-keyboard">
+      ${rows
+        .map(
+          (row) => `<div class="kb-row">${row.map((c) => renderKey(c)).join("")}</div>`
+        )
+        .join("")}
+    </div>
+  `;
+}
+
+function renderTrainer() {
+  destroyTrainerAvatars();
+  const prevScrollTop = app.querySelector<HTMLElement>(".trainer-card")?.scrollTop ?? 0;
+  const history = loadTrainerHistory();
+  const analysis = analyzeTrainerHistory(history);
+  const promptText = buildAiTrainingPrompt(analysis, trainerPromptCount, trainerPromptTopic);
+
+  if (analysis.sessionCount === 0) {
+    app.innerHTML = `
+      <div class="card trainer-card">
+        <div class="header">
+          <div class="title-wrap">
+            <h1>パーソナルトレーナー</h1>
+            <p>まだ練習記録がありません</p>
+          </div>
+          <button class="secondary-btn" id="trainer-back-btn">戻る</button>
+        </div>
+
+        ${buildMainModesGroupHtml(false)}
+      </div>
+    `;
+
+    bindMainModesGroupEvents();
+    app.querySelector("#trainer-back-btn")?.addEventListener("click", () => {
+      screen = trainerReturnScreen;
+      render();
+    });
+    return;
+  }
+
+  const maxChartKpm = Math.max(80, ...analysis.recentRecords.map((r) => r.kpm));
+  const totalHandMisses = analysis.handMisses.left + analysis.handMisses.right;
+  const leftPct = totalHandMisses > 0 ? Math.round((analysis.handMisses.left / totalHandMisses) * 100) : 50;
+  const rightPct = totalHandMisses > 0 ? 100 - leftPct : 50;
+
+  app.innerHTML = `
+    <div class="card trainer-card">
+      <div class="header trainer-header">
+        <div class="title-wrap">
+          <h1>パーソナルトレーナー</h1>
+          <p>累計 ${analysis.sessionCount} 回（${analysis.totalKeys.toLocaleString()} キー）の練習データをもとに分析しています</p>
+        </div>
+        <div class="trainer-header-actions">
+          <button class="secondary-btn" id="trainer-editor-btn">お題エディタ</button>
+          <button class="secondary-btn" id="trainer-back-btn">${trainerReturnScreen === "result" ? "結果へ戻る" : "タイトルへ戻る"}</button>
+        </div>
+      </div>
+
+      <div class="trainer-summary-grid">
+        <div class="trainer-stat-card">
+          <span class="trainer-stat-label">平均スコア</span>
+          <strong class="trainer-stat-val">${analysis.avgScore}<small>点</small></strong>
+          <span class="trainer-stat-sub">最高 ${analysis.bestScore}点</span>
+        </div>
+        <div class="trainer-stat-card">
+          <span class="trainer-stat-label">平均スピード</span>
+          <strong class="trainer-stat-val accent">${analysis.avgKpm}<small> KPM</small></strong>
+          <span class="trainer-stat-sub">最高 ${analysis.bestKpm} KPM</span>
+        </div>
+        <div class="trainer-stat-card">
+          <span class="trainer-stat-label">平均正確率</span>
+          <strong class="trainer-stat-val good">${analysis.avgAccuracy}<small>%</small></strong>
+          <span class="trainer-stat-sub">変換ミス累計 ${analysis.totalConvertMisses}回</span>
+        </div>
+        <div class="trainer-stat-card">
+          <span class="trainer-stat-label">85点以上連続</span>
+          <strong class="trainer-stat-val warn">${analysis.clearStreak}<small>回</small></strong>
+          <span class="trainer-stat-sub">目標 3回連続クリア</span>
+        </div>
+      </div>
+
+      <div class="trainer-two-col">
+        <div class="sub-panel trainer-panel trainer-praise-panel">
+          <h3>✨ 成長ポイント・よかった点</h3>
+          <div class="trainer-panel-with-avatar">
+            <ul class="trainer-bullet-list">
+              ${analysis.praises.map((p) => `<li>${escapeHtml(p)}</li>`).join("")}
+            </ul>
+            ${
+              settings.avatarMode !== "off"
+                ? `<div class="trainer-inline-avatar" id="trainer-praise-avatar" aria-hidden="true"></div>`
+                : ""
+            }
+          </div>
+        </div>
+
+        <div class="sub-panel trainer-panel trainer-advice-panel">
+          <h3>💡 傾向とワンポイントアドバイス</h3>
+          <div class="trainer-panel-with-avatar">
+            <ul class="trainer-bullet-list">
+              ${analysis.advices.map((a) => `<li>${escapeHtml(a)}</li>`).join("")}
+            </ul>
+            ${
+              settings.avatarMode !== "off"
+                ? `<div class="trainer-inline-avatar" id="trainer-advice-avatar" aria-hidden="true"></div>`
+                : ""
+            }
+          </div>
+        </div>
+      </div>
+
+      <div class="trainer-two-col">
+        <div class="sub-panel trainer-panel">
+          <div class="trainer-panel-head">
+            <h3>⌨️ 苦手キーヒートマップ</h3>
+            ${
+              totalHandMisses > 0
+                ? `<span class="trainer-mini-meta">左手 ${leftPct}% ／ 右手 ${rightPct}%</span>`
+                : `<span class="trainer-mini-meta">ミスなし！</span>`
+            }
+          </div>
+          ${renderTrainerHeatmap(analysis.missedTotals)}
+          <div class="trainer-hm-legend">
+            <span><i class="hm-dot low"></i>少し</span>
+            <span><i class="hm-dot mid"></i>やや多い</span>
+            <span><i class="hm-dot high"></i>要注意</span>
+          </div>
+        </div>
+
+        <div class="sub-panel trainer-panel">
+          <div class="trainer-panel-head">
+            <h3>📈 最近の成長グラフ（直近 ${analysis.recentRecords.length} 回）</h3>
+            <span class="trainer-mini-meta">棒：スコア ／ 下段：KPM</span>
+          </div>
+          <div class="trainer-chart">
+            ${analysis.recentRecords
+              .map((r) => {
+                const barH = Math.max(8, Math.min(100, r.score));
+                const kpmPct = Math.round((r.kpm / maxChartKpm) * 100);
+                const barCls = r.score >= 85 ? "chart-bar-good" : "chart-bar-normal";
+                return `
+                  <div class="chart-col" title="${escapeHtml(`${r.dateLabel} ${r.modeLabel}：${r.score}点 / ${r.kpm} KPM / 正確率${r.accuracy}%`)}">
+                    <span class="chart-val">${r.score}</span>
+                    <div class="chart-track">
+                      <div class="chart-bar ${barCls}" style="height:${barH}%"></div>
+                    </div>
+                    <span class="chart-kpm" style="opacity:${Math.max(0.55, kpmPct / 100)}">${r.kpm}</span>
+                  </div>`;
+              })
+              .join("")}
+          </div>
+        </div>
+      </div>
+
+      ${
+        analysis.recommendation
+          ? `<div class="sub-panel trainer-panel trainer-recommend-panel">
+              <div class="trainer-recommend-box">
+                <div class="trainer-recommend-info">
+                  <div class="trainer-recommend-label">今日のおすすめ特訓</div>
+                  <div class="trainer-recommend-title">${escapeHtml(analysis.recommendation.title)}</div>
+                  <div class="trainer-recommend-reason">${escapeHtml(analysis.recommendation.reason)}</div>
+                </div>
+                <button class="primary-btn trainer-rec-btn" id="trainer-start-rec-btn">この練習を始める</button>
+              </div>
+            </div>`
+          : ""
+      }
+
+      <div class="sub-panel trainer-panel trainer-prompt-panel">
+        <div class="trainer-prompt-head">
+          <div>
+            <h3>🤖 AI特訓単語集の作成プロンプト（無料 ChatGPT / Gemini 用）</h3>
+            <p class="trainer-prompt-desc">
+              下のプロンプトをコピーして ChatGPT や Gemini に貼り付けると、苦手キー特訓用の CSV 単語集を作ってくれます。できた CSV は「お題エディタ」へドラッグ＆ドロップするとすぐ練習できます。
+            </p>
+          </div>
+          <div class="trainer-prompt-controls">
+            <button class="toggle-chip" id="trainer-prompt-topic-chip" data-tooltip="特訓単語集のテーマを切り替えます">
+              <span class="chip-label">テーマ</span>
+              <strong>${escapeHtml(promptTopicLabel(trainerPromptTopic))}</strong>
+            </button>
+            <button class="toggle-chip" id="trainer-prompt-count-chip" data-tooltip="作成する特訓単語の問題数を切り替えます">
+              <span class="chip-label">問題数</span>
+              <strong>${trainerPromptCount}問</strong>
+            </button>
+            <button class="primary-btn trainer-copy-btn" id="trainer-copy-prompt-btn">プロンプトをコピー</button>
+          </div>
+        </div>
+        <textarea class="trainer-prompt-box" id="trainer-prompt-text" readonly rows="6">${escapeHtml(promptText)}</textarea>
+        ${
+          trainerCopyFeedback
+            ? `<div class="trainer-prompt-footer">
+          <span class="trainer-copy-feedback">${escapeHtml(trainerCopyFeedback)}</span>
+        </div>`
+            : ""
+        }
+      </div>
+    </div>
+  `;
+
+  const nextTrainerCard = app.querySelector<HTMLElement>(".trainer-card");
+  if (nextTrainerCard && prevScrollTop > 0) {
+    nextTrainerCard.scrollTop = prevScrollTop;
+  }
+
+  mountTrainerPanelAvatars();
+
+  app.querySelector("#trainer-back-btn")?.addEventListener("click", () => {
+    screen = trainerReturnScreen;
+    render();
+  });
+
+  app.querySelector("#trainer-editor-btn")?.addEventListener("click", () => {
+    openEditorScreen();
+  });
+
+  app.querySelector("#trainer-start-rec-btn")?.addEventListener("click", () => {
+    if (!analysis.recommendation) return;
+    if (analysis.recommendation.wordSet) {
+      settings.wordSet = analysis.recommendation.wordSet;
+      saveSettings();
+    }
+    startGame(analysis.recommendation.difficulty);
+  });
+
+  bindCycleControl(app.querySelector("#trainer-prompt-topic-chip"), (delta) => {
+    trainerPromptTopic = cycleValue(
+      ["daily", "pc", "business", "food"] as const,
+      trainerPromptTopic,
+      delta
+    );
+    trainerCopyFeedback = "";
+    render();
+  });
+
+  bindCycleControl(app.querySelector("#trainer-prompt-count-chip"), (delta) => {
+    trainerPromptCount = cycleValue([30, 50, 100] as const, trainerPromptCount, delta);
+    trainerCopyFeedback = "";
+    render();
+  });
+
+  app.querySelector("#trainer-copy-prompt-btn")?.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(promptText);
+      trainerCopyFeedback = "✅ コピーしました！ChatGPT や Gemini の入力欄に貼り付けて送信してください。";
+    } catch {
+      const ta = app.querySelector<HTMLTextAreaElement>("#trainer-prompt-text");
+      if (ta) {
+        ta.select();
+        document.execCommand("copy");
+        trainerCopyFeedback = "✅ コピーしました！ChatGPT や Gemini に貼り付けてください。";
+      } else {
+        trainerCopyFeedback = "テキスト欄を選択して Ctrl+C でコピーしてください。";
+      }
+    }
+    render();
+  });
+}
+
+function render() {
+  if (screen !== "trainer") {
+    destroyTrainerAvatars();
+  }
+  if (screen === "title") {
+    renderTitle();
+    resetIdleTimer();
+  } else {
+    clearIdleTimer();
+    if (screen === "course") renderCourse();
+    else if (screen === "settings") renderSettings();
+    else if (screen === "editor") renderEditor();
+    else if (screen === "trainer") renderTrainer();
+    else if (screen === "play") renderPlay();
+    else renderResult();
+  }
+  syncAvatarScreenAppearance();
+}
+
+function parseExternalWordSetFile(file: ExternalWordSetFile): Phrase[] {
+  const raw = file.content.replace(/^\uFEFF/, "");
+  if (file.ext === "json") {
+    try {
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      const out: Phrase[] = [];
+      parsed.forEach((item, idx) => {
+        if (item && Array.isArray(item.chunks) && item.chunks.length > 0) {
+          out.push({
+            id: `ext-${file.name}-${idx + 1}`,
+            difficulty: "word",
+            category: file.name,
+            chunks: item.chunks,
+          });
+        } else if (item && typeof item.kana === "string" && item.kana.trim()) {
+          const kana = item.kana.trim();
+          const display = typeof item.display === "string" && item.display.trim() ? item.display.trim() : kana;
+          out.push({
+            id: `ext-${file.name}-${idx + 1}`,
+            difficulty: "word",
+            category: file.name,
+            chunks: [{ kana, display }],
+          });
+        }
+      });
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  // CSV / TXT: 1行に「よみがな,表示」またはタブ区切り
+  const lines = raw.split(/\r?\n/);
+  const out: Phrase[] = [];
+  lines.forEach((line, idx) => {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) return;
+    const parts = trimmed.includes("\t") ? trimmed.split("\t") : trimmed.split(",");
+    const kana = (parts[0] ?? "").trim();
+    const display = (parts[1] ?? "").trim() || kana;
+    if (!kana) return;
+    if (idx === 0 && (kana === "よみがな" || kana.toLowerCase() === "kana")) return;
+    out.push({
+      id: `ext-${file.name}-${out.length + 1}`,
+      difficulty: "word",
+      category: file.name,
+      chunks: [{ kana, display }],
+    });
+  });
+  return out;
+}
+
+async function tryLoadExternalWordSets() {
+  try {
+    wordsetsDirPath = await invoke<string>("get_wordsets_dir");
+    const files = await invoke<ExternalWordSetFile[]>("load_external_wordsets");
+    externalWordSets = files
+      .map((f) => ({ name: f.name, phrases: parseExternalWordSetFile(f) }))
+      .filter((s) => s.phrases.length > 0);
+    if (
+      settings.wordSet.startsWith("ext:") &&
+      !externalWordSets.some((s) => `ext:${s.name}` === settings.wordSet)
+    ) {
+      settings.wordSet = "basic";
+      saveSettings();
+    }
+    if (screen === "title" || screen === "settings") render();
+  } catch {
+    // ブラウザ実行時など Tauri 未接続時は内蔵データのみ利用
+  }
+}
+
+async function handleEditorDroppedFiles(paths: string[]) {
+  const validFiles: ExternalWordSetFile[] = [];
+  for (const p of paths) {
+    try {
+      const file = await invoke<ExternalWordSetFile>("read_wordset_file", { path: p });
+      validFiles.push(file);
+    } catch {
+      // 非対応ファイルはスキップ
+    }
+  }
+  if (validFiles.length === 0) {
+    editorStatus = "対応形式（.csv / .txt / .json）のファイルをドロップしてください。";
+    render();
+    return;
+  }
+
+  if (validFiles.length === 1) {
+    const f = validFiles[0];
+    const parsed = parseExternalWordSetFile(f);
+    if (parsed.length === 0) {
+      editorStatus = `「${f.name}」から有効な単語を読み込めませんでした。`;
+      render();
+      return;
+    }
+    editorSelectedName = "";
+    editorSetName = f.name;
+    editorEntries = parsed.map((p) => ({
+      kana: p.chunks.map((c) => c.kana).join(""),
+      display: p.chunks.map((c) => c.display).join(""),
+    }));
+    editorStatus = `「${f.name}」を読み込みました（${editorEntries.length}問）。確認して保存を押してください。`;
+    render();
+    return;
+  }
+
+  // 複数ファイルの場合はまとめて wordsets へ保存
+  let savedCount = 0;
+  let lastSaved = "";
+  for (const f of validFiles) {
+    const parsed = parseExternalWordSetFile(f);
+    if (parsed.length === 0) continue;
+    const csv =
+      parsed
+        .map(
+          (p) =>
+            `${p.chunks.map((c) => c.kana).join("")},${p.chunks.map((c) => c.display).join("")}`
+        )
+        .join("\n") + "\n";
+    try {
+      await invoke<string>("save_external_wordset", { name: f.name, content: csv });
+      savedCount += 1;
+      lastSaved = f.name;
+    } catch {
+      // ignore individual error
+    }
+  }
+  await tryLoadExternalWordSets();
+  if (savedCount > 0) {
+    openEditorScreen(lastSaved);
+    editorStatus = `${savedCount}件のファイルを wordsets へ追加しました！`;
+    render();
+  } else {
+    editorStatus = "有効な単語データを読み込めませんでした。";
+    render();
+  }
+}
+
+async function setupEditorDragDrop() {
+  try {
+    const win = getCurrentWindow();
+    await win.onDragDropEvent((event) => {
+      if (screen !== "editor") return;
+      const card = document.querySelector(".editor-card");
+      if (event.payload.type === "over" || event.payload.type === "enter") {
+        card?.classList.add("drop-active");
+      } else if (event.payload.type === "leave") {
+        card?.classList.remove("drop-active");
+      } else if (event.payload.type === "drop") {
+        card?.classList.remove("drop-active");
+        void handleEditorDroppedFiles(event.payload.paths);
+      }
+    });
+  } catch {
+    // ブラウザ実行時は無視
+  }
+}
+
+const APP_WINDOW_TITLE = IS_DEV_BUILD
+  ? `日本語入力マスター v${pkg.version}`
+  : "日本語入力マスター";
+const EDITOR_WINDOW_TITLE = IS_DEV_BUILD
+  ? `お題エディタ - 日本語入力マスター v${pkg.version}`
+  : "お題エディタ - 日本語入力マスター";
+
+async function showMainWindowReady() {
+  try {
+    const win = getCurrentWindow();
+    await win.setTitle(launchedAsEditor ? EDITOR_WINDOW_TITLE : APP_WINDOW_TITLE);
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+    );
+    await win.show();
+  } catch {
+    // ブラウザ実行時は無視
+  }
+}
+
+async function initApp() {
+  await tryLoadExternalWordSets();
+  void setupEditorDragDrop();
+  try {
+    launchedAsEditor = await invoke<boolean>("is_editor_launch");
+  } catch {
+    launchedAsEditor = false;
+  }
+  if (launchedAsEditor) {
+    document.title = EDITOR_WINDOW_TITLE;
+    openEditorScreen();
+  } else {
+    render();
+    if (settings.autoCheckUpdate) {
+      void checkForAppUpdate(false);
+    }
+  }
+  void showMainWindowReady();
+}
+
+document.title = APP_WINDOW_TITLE;
+updateViewportScale();
+syncAvatarStage();
+startAvatarIdleMotion();
+window.addEventListener("resize", () => {
+  updateViewportScale();
+  syncAvatarStage();
+});
+window.addEventListener("keydown", handleKeyDown);
+window.addEventListener("mousemove", (e) => {
+  if (demoActive) {
+    if (performance.now() - demoStartedAt < demoMouseGraceMs) {
+      demoLastMouseX = e.clientX;
+      demoLastMouseY = e.clientY;
+      return;
+    }
+    if (demoLastMouseX === null || demoLastMouseY === null) {
+      demoLastMouseX = e.clientX;
+      demoLastMouseY = e.clientY;
+      return;
+    }
+    if (Math.hypot(e.clientX - demoLastMouseX, e.clientY - demoLastMouseY) >= 4) {
+      stopDemoAndReturnToTitle();
+    }
+  } else if (screen === "title") {
+    resetIdleTimer();
+  }
+});
+window.addEventListener("mousedown", () => {
+  if (demoActive) {
+    if (performance.now() - demoStartedAt >= 300) {
+      stopDemoAndReturnToTitle();
+    }
+  } else if (screen === "title") {
+    resetIdleTimer();
+  }
+});
+window.addEventListener("wheel", () => {
+  if (demoActive) {
+    if (performance.now() - demoStartedAt >= 300) {
+      stopDemoAndReturnToTitle();
+    }
+  } else if (screen === "title") {
+    resetIdleTimer();
+  }
+});
+void initApp();
